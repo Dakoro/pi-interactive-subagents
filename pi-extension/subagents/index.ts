@@ -63,6 +63,7 @@ import {
   type ActivityReadResult,
   type SubagentActivityState,
 } from "./activity.ts";
+import { clearSteerDir, takeSteerMessages, writeSteerMessage } from "./steer.ts";
 
 /** Absolute path to `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
 const SUBAGENTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -610,12 +611,20 @@ function resolveResultPresentation(
   result: Pick<
     SubagentResult,
     "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage" | "paneLost"
+    | "undeliveredMessages"
   >,
   name: string,
 ): string {
   // Name is the persistent handle: the same name steers a running subagent or
   // resumes a finished one, so follow-ups always reference it.
-  const sessionRef = `\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
+  const undelivered = result.undeliveredMessages ?? [];
+  const undeliveredNote = undelivered.length
+    ? `\n\nNot delivered — ${undelivered.length} message(s) sent with subagent_message arrived ` +
+      `after it had stopped reading, so it never saw them:\n` +
+      undelivered.map((m) => `- ${m.length > 300 ? `${m.slice(0, 300)}…` : m}`).join("\n") +
+      `\nResend with subagent_message({ name: "${name}", message }) to resume it with them.`
+    : "";
+  const sessionRef = `${undeliveredNote}\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
 
   if (result.paneLost) {
     // The watcher could no longer read the pane and no exit signal arrived.
@@ -664,6 +673,8 @@ interface SubagentResult {
   errorMessage?: string;
   /** The watcher lost the pane before any exit signal arrived (outcome unknown). */
   paneLost?: boolean;
+  /** subagent_message texts the child never read because it exited first. */
+  undeliveredMessages?: string[];
   /** Aggregate usage/model/tool stats parsed from the completed session file. */
   stats?: SessionStats;
 }
@@ -1089,24 +1100,49 @@ function resolveRunningByName(name: string):
   return { error: `Ambiguous subagent name "${requestedName}". Matches: ${candidates}` };
 }
 
+interface SteerTransport {
+  /** Type text + Enter into a pane (Claude Code children only). */
+  typeIntoPane: (surface: string, text: string) => void;
+  /** Queue a message on a pi child's file-based steering channel. */
+  writeMessage: (sessionFile: string, text: string) => void;
+}
+
+const defaultSteerTransport: SteerTransport = {
+  typeIntoPane: sendCommand,
+  writeMessage: (sessionFile, text) => {
+    writeSteerMessage(sessionFile, text);
+  },
+};
+
 /**
- * Type a follow-up message into a running subagent's live pane. Newlines are
- * collapsed to spaces because each newline submits a turn in the child's TUI
- * editor; a multi-line message would otherwise fire as several partial turns.
+ * Deliver a follow-up message to a running subagent.
+ *
+ * pi children get it through their steering channel (`<session>.steer.d/`,
+ * read by subagent-done.ts), so nothing is typed into the terminal: if the
+ * child has just exited, the message stays unread and is reported back instead
+ * of running as a shell command. Newlines are kept.
+ *
+ * Claude Code children have no such channel, so the message is still typed
+ * into the pane, with newlines collapsed to spaces (each newline would submit
+ * a separate turn in the child's editor).
  */
 function steerSubagent(
   running: RunningSubagent,
   message: string,
-  send: (surface: string, command: string) => void = sendCommand,
-): { ok: true } | { error: string } {
-  const flattened = message.replace(/\s*\n\s*/g, " ").trim();
+  transport: Partial<SteerTransport> = {},
+): { ok: true; via: "file" | "pane" } | { error: string } {
+  const t = { ...defaultSteerTransport, ...transport };
   try {
-    send(running.surface, flattened);
-    return { ok: true };
+    if (running.cli === "claude") {
+      t.typeIntoPane(running.surface, message.replace(/\s*\n\s*/g, " ").trim());
+      return { ok: true, via: "pane" };
+    }
+    t.writeMessage(running.sessionFile, message.trim());
+    return { ok: true, via: "file" };
   } catch (error: any) {
     return {
       error:
-        `Failed to deliver message to subagent "${running.name}" via the pane backend: ` +
+        `Failed to deliver message to subagent "${running.name}": ` +
         `${error?.message ?? String(error)}`,
     };
   }
@@ -1114,7 +1150,7 @@ function steerSubagent(
 
 function handleSubagentSteer(
   params: { name?: string; message?: string },
-  send: (surface: string, command: string) => void = sendCommand,
+  transport: Partial<SteerTransport> = {},
 ) {
   const message = params.message?.trim();
   if (!message) {
@@ -1134,7 +1170,7 @@ function handleSubagentSteer(
   const now = Date.now();
   observeRunningSubagent(running, now);
 
-  const steer = steerSubagent(running, message, send);
+  const steer = steerSubagent(running, message, transport);
   if ("error" in steer) {
     return {
       content: [{ type: "text" as const, text: steer.error }],
@@ -1149,10 +1185,14 @@ function handleSubagentSteer(
     content: [{
       type: "text" as const,
       text:
-        `Message delivered to running subagent "${running.name}". It picks this up at its next ` +
-        `turn boundary. If it exits, its result still arrives as a steer message.`,
+        steer.via === "file"
+          ? `Message queued for running subagent "${running.name}". It is injected at its next ` +
+            `turn boundary, or starts a new turn if it is waiting. If it exits before reading it, ` +
+            `its result says so. Either way the result still arrives as a steer message.`
+          : `Message delivered to running subagent "${running.name}". It picks this up at its next ` +
+            `turn boundary. If it exits, its result still arrives as a steer message.`,
     }],
-    details: { id: running.id, name: running.name, status: "steered" },
+    details: { id: running.id, name: running.name, status: "steered", via: steer.via },
   };
 }
 
@@ -1524,6 +1564,7 @@ async function launchSubagent(
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
   const exitCodeFile = exitCodeFileFor(subagentSessionFile);
   rmSync(exitCodeFile, { force: true });
+  clearSteerDir(subagentSessionFile);
   const command = `${piCommand}${buildExitTrailer(exitCodeFile)}`;
   const launchScriptName = `${(params.name || "subagent")
     .toLowerCase()
@@ -1663,6 +1704,10 @@ async function watchSubagent(
     // sidecar) before the script wrote its exit code; drop it so it can't be
     // mistaken for the completion of a later resume of the same session.
     if (running.exitCodeFile) rmSync(running.exitCodeFile, { force: true });
+    // Messages the child never read (it exited first) are reported, not lost.
+    const undeliveredMessages =
+      running.cli === "claude" ? [] : takeSteerMessages(sessionFile).map((m) => m.message);
+    if (running.cli !== "claude") clearSteerDir(sessionFile);
 
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
@@ -1746,6 +1791,7 @@ async function watchSubagent(
       elapsed,
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
       ...(result.paneLost ? { paneLost: true } : {}),
+      ...(undeliveredMessages.length ? { undeliveredMessages } : {}),
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
@@ -2376,6 +2422,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // immediate completion.
         const exitCodeFile = exitCodeFileFor(sessionPath);
         rmSync(exitCodeFile, { force: true });
+        // Same for messages queued to an earlier run that never read them:
+        // they were already reported with that run's result.
+        clearSteerDir(sessionPath);
         const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${buildExitTrailer(exitCodeFile)}`;
         const launchScriptFile = join(
           artifactDir,

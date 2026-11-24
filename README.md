@@ -26,7 +26,7 @@ Replace the original package installation with this fork; loading both registers
 The Herdr backend:
 
 - Splits right from the calling agent's pane with `--no-focus`, then labels the new pane. Explicit downward splits are also supported.
-- Sends launches and messages through `pane run` (ordered bracketed paste + Enter), reads unwrapped output, and closes completed panes.
+- Sends launch commands through `pane run` (ordered bracketed paste + Enter) and closes completed panes. Follow-up messages to pi sub-agents go through a file channel, not `pane run`.
 - Reports child states as `working`, `idle`, and `blocked` (when `ask_question` awaits a reply), including when the child runs with `--no-extensions`. Reporting registers no additional tools.
 - Pins nested spawns to the same backend and explicitly preserves the working directory on launch and sandboxed resume.
 
@@ -106,7 +106,7 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 subagent_message({ name: "scout", message: "Also check the auth middleware" });
 ```
 
-- **Running** — the message is typed into the live pane (newlines flattened) and picked up at the next turn boundary. The call returns immediately; the eventual completion still arrives as a steer message.
+- **Running** — the message is written to the sub-agent's steering channel, a file in `<session>.steer.d/`. The child reads it and injects it at its next turn boundary, or starts a new turn if it is waiting. Newlines are kept. Nothing is typed into the terminal, so a message can never run as a shell command if the child has just exited. A message the child never read (it exited first) is listed in its result instead of being lost. The call returns immediately; the eventual completion still arrives as a steer message. Claude Code sub-agents (`cli: claude`) have no steering channel: for them the message is still typed into the pane, with newlines flattened.
 - **Finished** — the session is resumed with the message as the follow-up task, like a fresh spawn: fire-and-forget, always autonomous, result steered back later. The resumed run reclaims its original name.
 
 Every spawn records name → session file in `artifacts/<sessionId>/subagent-registry.json`, so names stay addressable across pi restarts. A nested sub-agent that spawns children gets its own registry keyed by its own session id. Resume is refused with a clear error (listing known names) if the name isn't registered, the session file is gone, or the session predates sandboxed resume.

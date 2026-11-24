@@ -18,6 +18,31 @@ import { Type } from "typebox";
 import { writeFileSync } from "node:fs";
 import { createSubagentActivityRecorder } from "./activity.ts";
 import { createHerdrStateReporter } from "./herdr-state.ts";
+import { hasPendingSteers, joinSteerMessages, takeSteerMessages } from "./steer.ts";
+
+/** How often a subagent checks its steering channel for parent messages. */
+export const STEER_POLL_MS = 250;
+
+/**
+ * Claim pending parent messages and inject them as one user message.
+ * `deliverAs: "steer"` only applies while the agent is running (pi ignores it
+ * when idle, where the message starts a new turn instead). Returns the number
+ * of messages delivered.
+ */
+export function deliverPendingSteers(
+  sessionFile: string,
+  send: (text: string) => Promise<void> | void,
+  onError: (error: unknown) => void = () => {},
+): number {
+  const messages = takeSteerMessages(sessionFile);
+  if (messages.length === 0) return 0;
+  try {
+    Promise.resolve(send(joinSteerMessages(messages))).catch(onError);
+  } catch (error) {
+    onError(error);
+  }
+  return messages.length;
+}
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
   return agentStarted;
@@ -180,6 +205,26 @@ export default function (pi: ExtensionAPI) {
 
   let userTookOver = false;
   let agentStarted = false;
+  let steerTimer: ReturnType<typeof setInterval> | null = null;
+  const steerSessionFile = process.env.PI_SUBAGENT_SESSION;
+
+  // Parent messages (subagent_message on a running subagent) arrive as files,
+  // not as keystrokes. Wait for the first run so a message can never jump
+  // ahead of the initial task.
+  function pumpSteers(ctx?: { ui?: { notify?: Function } }) {
+    if (!steerSessionFile || !agentStarted) return;
+    deliverPendingSteers(
+      steerSessionFile,
+      (text) => {
+        // A parent message answers any pending ask_question.
+        awaitingAnswer = false;
+        return pi.sendUserMessage(text, { deliverAs: "steer" });
+      },
+      (error) => {
+        ctx?.ui?.notify?.(`Could not deliver a message from the orchestrator: ${String(error)}`, "error");
+      },
+    );
+  }
   // Set when ask_question is called; suppresses auto-exit so the session stays
   // open while it waits for the orchestrator's reply. Cleared when the reply
   // lands — on `input` (covers a reply steered into the current run) and on
@@ -188,6 +233,10 @@ export default function (pi: ExtensionAPI) {
 
   // Show widget + status bar on session start
   pi.on("session_start", (_event, ctx) => {
+    if (steerSessionFile && !steerTimer) {
+      steerTimer = setInterval(() => pumpSteers(ctx), STEER_POLL_MS);
+      steerTimer.unref?.();
+    }
     void herdr.report("idle");
     recorder.sessionStart();
     const tools = pi.getAllTools();
@@ -239,9 +288,13 @@ export default function (pi: ExtensionAPI) {
     // In both cases the session parks as `waiting` and resumes when the next
     // turn lands.
     const hasPendingChildren = runningChildrenCount() > 0;
+    // A parent message that arrived during the final turn is answered first:
+    // stay open and let the steering pump start a new turn with it.
+    const hasUnreadParentMessage = !!steerSessionFile && hasPendingSteers(steerSessionFile);
     const shouldExit =
       !awaitingAnswer &&
       !hasPendingChildren &&
+      !hasUnreadParentMessage &&
       autoExit &&
       shouldAutoExitOnAgentEnd(userTookOver, messages);
 
@@ -323,6 +376,10 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (event) => {
+    if (steerTimer) {
+      clearInterval(steerTimer);
+      steerTimer = null;
+    }
     await herdr.release();
     recorder.sessionShutdown((event as any).reason);
   });

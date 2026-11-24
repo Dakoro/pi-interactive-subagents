@@ -57,6 +57,11 @@ import {
 } from "../pi-extension/subagents/subagent-done.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import { __pollForExitTest__ } from "../pi-extension/subagents/tmux.ts";
+import {
+  hasPendingSteers,
+  takeSteerMessages,
+  writeSteerMessage,
+} from "../pi-extension/subagents/steer.ts";
 
 // --- Helpers ---
 
@@ -1736,6 +1741,7 @@ describe("subagent-done.ts", () => {
     function setupCapturingExtension(sessionFile: string) {
       const handlers = new Map<string, Array<(...args: any[]) => void>>();
       const tools: any[] = [];
+      const sentUserMessages: Array<[string, any]> = [];
       const api = {
         on(event: string, handler: (...args: any[]) => void) {
           if (!handlers.has(event)) handlers.set(event, []);
@@ -1743,7 +1749,11 @@ describe("subagent-done.ts", () => {
         },
         registerTool(t: any) { tools.push(t); },
         registerCommand() {}, registerMessageRenderer() {}, registerShortcut() {},
-        sendUserMessage() {}, sendMessage() {}, getAllTools() { return []; },
+        sendUserMessage(text: string, options?: any) {
+          sentUserMessages.push([text, options]);
+          return Promise.resolve();
+        },
+        sendMessage() {}, getAllTools() { return []; },
       } as any;
       const saved = {
         session: process.env.PI_SUBAGENT_SESSION,
@@ -1768,8 +1778,70 @@ describe("subagent-done.ts", () => {
         const tool = tools.find((t) => t.name === "ask_question");
         await tool.execute("c1", { question: "v1 or v2?" }, undefined, undefined, { shutdown() {} });
       };
-      return { emit, ask, restore };
+      return { emit, ask, restore, sentUserMessages };
     }
+
+    const uiCtx = { ui: { setWidget() {}, notify() {} } };
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    it("injects parent messages from the steering channel, only after the first run starts", async () => {
+      const dir = createTestDir();
+      const sessionFile = join(dir, "s.jsonl");
+      const { emit, restore, sentUserMessages } = setupCapturingExtension(sessionFile);
+      try {
+        emit("session_start", {}, uiCtx);
+        writeSteerMessage(sessionFile, "hello");
+        await sleep(400);
+        assert.deepEqual(sentUserMessages, [], "must not jump ahead of the initial task");
+
+        emit("agent_start");
+        writeSteerMessage(sessionFile, "second\nline");
+        await sleep(400);
+        assert.deepEqual(sentUserMessages, [["hello\n\nsecond\nline", { deliverAs: "steer" }]]);
+        assert.equal(hasPendingSteers(sessionFile), false, "messages are claimed");
+      } finally {
+        emit("session_shutdown", {});
+        restore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("treats a parent message as the answer to a pending ask_question", async () => {
+      const dir = createTestDir();
+      const sessionFile = join(dir, "s.jsonl");
+      const { emit, ask, restore, sentUserMessages } = setupCapturingExtension(sessionFile);
+      try {
+        emit("session_start", {}, uiCtx);
+        emit("agent_start");
+        await ask();
+        writeSteerMessage(sessionFile, "use v2");
+        await sleep(400);
+        assert.equal(sentUserMessages.length, 1);
+        let shutdown = false;
+        emit("agent_end", { messages: [] }, { shutdown() { shutdown = true; } });
+        assert.equal(shutdown, true, "the answered question must not keep the session parked");
+      } finally {
+        emit("session_shutdown", {});
+        restore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("stays open at agent_end when a parent message is still unread", () => {
+      const dir = createTestDir();
+      const sessionFile = join(dir, "s.jsonl");
+      const { emit, restore } = setupCapturingExtension(sessionFile);
+      try {
+        emit("agent_start");
+        writeSteerMessage(sessionFile, "one more thing");
+        let shutdown = false;
+        emit("agent_end", { messages: [] }, { shutdown() { shutdown = true; } });
+        assert.equal(shutdown, false, "an unread parent message must be answered before exiting");
+      } finally {
+        restore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
 
     it("exits (does not park) when the reply arrives mid-run via input", async () => {
       const dir = createTestDir();
@@ -2344,18 +2416,37 @@ describe("subagent interruption", () => {
     }
   });
 
-  it("steers a running subagent by typing into its pane (newlines flattened)", () => {
+  it("steers a pi subagent through its steering channel, never by typing into the pane", () => {
+    const testApi = (subagentsModule as any).__test__;
+    let written: [string, string] | null = null;
+    let typed = false;
+    const running = makeRunning();
+
+    const result = testApi.steerSubagent(running, "  do this\nthen that  ", {
+      writeMessage: (sessionFile: string, text: string) => { written = [sessionFile, text]; },
+      typeIntoPane: () => { typed = true; },
+    });
+
+    assert.deepEqual(result, { ok: true, via: "file" });
+    assert.deepEqual(written, ["worker.jsonl", "do this\nthen that"], "newlines are kept");
+    assert.equal(typed, false, "nothing may be typed into a pi child's pane");
+  });
+
+  it("still types into the pane for Claude Code children (newlines flattened)", () => {
     const testApi = (subagentsModule as any).__test__;
     let sentSurface = "";
     let sentText = "";
-    const running = makeRunning();
+    const running = makeRunning({ cli: "claude" });
 
-    const result = testApi.steerSubagent(running, "do this\nthen that", (surface: string, text: string) => {
-      sentSurface = surface;
-      sentText = text;
+    const result = testApi.steerSubagent(running, "do this\nthen that", {
+      typeIntoPane: (surface: string, text: string) => {
+        sentSurface = surface;
+        sentText = text;
+      },
+      writeMessage: () => { throw new Error("must not be used for claude"); },
     });
 
-    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(result, { ok: true, via: "pane" });
     assert.equal(sentSurface, "pane-1");
     assert.equal(sentText, "do this then that");
   });
@@ -2364,11 +2455,39 @@ describe("subagent interruption", () => {
     const testApi = (subagentsModule as any).__test__;
     const running = makeRunning();
 
-    const result = testApi.steerSubagent(running, "hi", () => {
-      throw new Error("mux write failed");
+    const result = testApi.steerSubagent(running, "hi", {
+      writeMessage: () => {
+        throw new Error("disk full");
+      },
     });
 
-    assert.match(result.error, /Failed to deliver message/);
+    assert.match(result.error, /Failed to deliver message to subagent "Worker": disk full/);
+  });
+
+  it("writes a real steering file that the child-side reader claims once", () => {
+    withTempDir((dir) => {
+      const testApi = (subagentsModule as any).__test__;
+      const sessionFile = join(dir, "child.jsonl");
+      const running = makeRunning({ sessionFile });
+      assert.deepEqual(testApi.steerSubagent(running, "first"), { ok: true, via: "file" });
+      assert.deepEqual(testApi.steerSubagent(running, "second\nline"), { ok: true, via: "file" });
+      assert.equal(hasPendingSteers(sessionFile), true);
+      assert.deepEqual(takeSteerMessages(sessionFile).map((m) => m.message), ["first", "second\nline"]);
+      assert.deepEqual(takeSteerMessages(sessionFile), [], "claimed messages are gone");
+      assert.equal(hasPendingSteers(sessionFile), false);
+    });
+  });
+
+  it("reports messages the subagent never read in its result", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const presentation = testApi.resolveResultPresentation(
+      { exitCode: 0, elapsed: 3, summary: "done", undeliveredMessages: ["also check auth"] },
+      "scout",
+    );
+    assert.match(presentation, /^Sub-agent "scout" completed/);
+    assert.match(presentation, /Not delivered — 1 message\(s\)/);
+    assert.match(presentation, /- also check auth/);
+    assert.match(presentation, /Follow up with subagent_message/);
   });
 
   it("delivers a steer message and forces local status waiting", () => {
@@ -2397,16 +2516,18 @@ describe("subagent interruption", () => {
       runningMap.set("a1", makeRunning({ statusState: activeState }));
 
       const result = withMockedNow(20_000, () =>
-        testApi.handleSubagentSteer({ name: "Worker", message: "keep going" }, (surface: string, text: string) => {
-          sentSurface = surface;
-          sentText = text;
+        testApi.handleSubagentSteer({ name: "Worker", message: "keep going" }, {
+          writeMessage: (sessionFile: string, text: string) => {
+            sentSurface = sessionFile;
+            sentText = text;
+          },
         }),
       );
 
-      assert.equal(sentSurface, "pane-1");
+      assert.equal(sentSurface, "worker.jsonl");
       assert.equal(sentText, "keep going");
-      assert.equal(result.content[0].text.includes('Message delivered to running subagent "Worker"'), true);
-      assert.deepEqual(result.details, { id: "a1", name: "Worker", status: "steered" });
+      assert.equal(result.content[0].text.includes('Message queued for running subagent "Worker"'), true);
+      assert.deepEqual(result.details, { id: "a1", name: "Worker", status: "steered", via: "file" });
       const snapshot = classifyStatus(runningMap.get("a1").statusState, 20_000);
       assert.equal(snapshot.kind, "waiting");
       assert.equal(runningMap.has("a1"), true);
@@ -2421,7 +2542,7 @@ describe("subagent interruption", () => {
     runningMap.clear();
     try {
       runningMap.set("a1", makeRunning());
-      const result = testApi.handleSubagentSteer({ name: "Worker", message: "  " }, () => {});
+      const result = testApi.handleSubagentSteer({ name: "Worker", message: "  " }, { writeMessage: () => {} });
       assert.match(result.content[0].text, /`message` is required/);
     } finally {
       runningMap.clear();
@@ -2452,8 +2573,10 @@ describe("subagent interruption", () => {
       runningMap.set("a1", makeRunning({ statusState: activeState }));
 
       const result = withMockedNow(20_000, () =>
-        testApi.handleSubagentSteer({ name: "Worker", message: "go" }, () => {
-          throw new Error("mux write failed");
+        testApi.handleSubagentSteer({ name: "Worker", message: "go" }, {
+          writeMessage: () => {
+            throw new Error("disk full");
+          },
         }),
       );
 
