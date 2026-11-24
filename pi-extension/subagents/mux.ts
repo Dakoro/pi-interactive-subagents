@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 
 import {
   isHerdrAvailable, isHerdrSurface, createHerdrSurface, sendHerdrCommand,
-  readHerdrScreen, readHerdrScreenAsync, closeHerdrSurface,
+  readHerdrScreen, readHerdrScreenAsync, closeHerdrSurface, pickHerdrSplitTarget,
 } from "./herdr.ts";
 
 const execFileAsync = promisify(execFile);
@@ -115,13 +115,23 @@ function rebalanceSurfaces(hintPane?: string): void {
 // ── Surface primitives ──
 
 /**
- * Create a new pane for a subagent: a right split off the parent pi's pane,
- * so new panes follow the agent rather than the user's focus.
+ * Create a new pane for a subagent, never stealing focus.
  * See https://github.com/HazAT/pi-interactive-subagents/issues/12
  *
- * Returns the new pane id (e.g. `%12`).
+ * tmux: a right split off the parent pi's pane, then a debounced
+ * `even-horizontal` rebalance.
+ * Herdr: the first subagent splits the parent pi's pane to the right; while
+ * other subagents of this session are live (`siblings`), new ones split the
+ * tallest of them downward, so subagents stack in one column instead of each
+ * halving the parent's pane. See pickHerdrSplitTarget.
+ *
+ * Returns the new surface handle (e.g. `%12` or `herdr:w1:p3`).
  */
-export function createSurface(name: string): string {
+export function createSurface(name: string, siblings: readonly string[] = []): string {
+  if (getMuxBackend() === "herdr") {
+    const target = pickHerdrSplitTarget(siblings);
+    return createHerdrSurface(name, target.direction, `herdr:${target.parent}`);
+  }
   return createSurfaceSplit(name, "right");
 }
 

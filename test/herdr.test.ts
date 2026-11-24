@@ -10,12 +10,15 @@ import {
   buildExitTrailer, exitCodeFileFor,
 } from "../pi-extension/subagents/mux.ts";
 import { createHerdrStateReporter } from "../pi-extension/subagents/herdr-state.ts";
+import {
+  isHerdrAvailable, pickHerdrSplitTarget, resetHerdrAvailabilityCache,
+} from "../pi-extension/subagents/herdr.ts";
 
 describe("Herdr CLI contract", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-herdr-test-"));
   const log = join(dir, "calls.jsonl");
   const binary = join(dir, "herdr binary");
-  const keys = ["PATH", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_BIN_PATH", "PI_SUBAGENT_MUX", "TMUX", "HERDR_TEST_LOG", "HERDR_TEST_SPLIT", "HERDR_TEST_READ", "HERDR_TEST_FAIL", "PI_SUBAGENT_SURFACE"];
+  const keys = ["PATH", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_BIN_PATH", "PI_SUBAGENT_MUX", "TMUX", "HERDR_TEST_LOG", "HERDR_TEST_SPLIT", "HERDR_TEST_READ", "HERDR_TEST_FAIL", "HERDR_TEST_LIST", "PI_SUBAGENT_SURFACE"];
   const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
   const calls = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(s => JSON.parse(s));
 
@@ -28,6 +31,7 @@ if (process.env.HERDR_TEST_FAIL && process.env.HERDR_TEST_FAIL === args[1]) proc
 if (args[0] === '--version') console.log('herdr 0.9.5');
 else if (args[1] === 'split') console.log(process.env.HERDR_TEST_SPLIT || JSON.stringify({result:{pane:{pane_id:'w1:p2'}}}));
 else if (args[1] === 'read') console.log(process.env.HERDR_TEST_READ || 'ready');
+else if (args[1] === 'list') console.log(process.env.HERDR_TEST_LIST || '{"result":{"panes":[]}}');
 else console.log('{}');
 `, { mode: 0o755 });
     writeFileSync(join(dir, "tmux"), "#!/bin/sh\necho '%99'\n", { mode: 0o755 });
@@ -42,6 +46,7 @@ else console.log('{}');
     delete process.env.HERDR_TEST_SPLIT;
     delete process.env.HERDR_TEST_READ;
     delete process.env.HERDR_TEST_FAIL;
+    delete process.env.HERDR_TEST_LIST;
     writeFileSync(log, "");
   });
 
@@ -180,6 +185,47 @@ else console.log('{}');
       maxConsecutiveReadFailures: 1,
     });
     assert.deepEqual(result, { reason: "exitcode", exitCode: 0 });
+  });
+
+  it("probes the herdr binary once, not on every availability check", () => {
+    resetHerdrAvailabilityCache();
+    assert.equal(isHerdrAvailable(), true);
+    assert.equal(isHerdrAvailable(), true);
+    assert.equal(getMuxBackend(), "herdr");
+    assert.equal(isMuxAvailable(), true);
+    assert.equal(calls().filter((c) => c[0] === "--version").length, 1);
+    // Environment checks are not cached: leaving Herdr is seen immediately.
+    delete process.env.HERDR_ENV;
+    assert.equal(isHerdrAvailable(), false);
+  });
+
+  const paneList = (panes: Array<[string, number]>) =>
+    JSON.stringify({ result: { panes: panes.map(([pane_id, rows]) => ({ pane_id, scroll: { viewport_rows: rows } })) } });
+
+  it("splits the caller to the right when no sibling subagent is live", () => {
+    assert.deepEqual(pickHerdrSplitTarget([]), { parent: "w1:p1", direction: "right" });
+    assert.equal(calls().some((c) => c[1] === "list"), false, "no list call needed");
+    // tmux handles are ignored.
+    assert.deepEqual(pickHerdrSplitTarget(["%3"]), { parent: "w1:p1", direction: "right" });
+  });
+
+  it("stacks new subagents under the tallest live sibling", () => {
+    process.env.HERDR_TEST_LIST = paneList([["w1:p1", 48], ["w1:p2", 23], ["w1:p3", 24], ["w2:p1", 50]]);
+    // w2:p1 is taller but is not a sibling, so it is never chosen.
+    assert.deepEqual(pickHerdrSplitTarget(["herdr:w1:p2", "herdr:w1:p3"]), { parent: "w1:p3", direction: "down" });
+
+    const surface = createSurface("scout-3", ["herdr:w1:p2", "herdr:w1:p3"]);
+    assert.equal(surface, "herdr:w1:p2"); // id returned by the fake split
+    assert.ok(calls().some((c) => JSON.stringify(c) === JSON.stringify(["pane", "split", "w1:p3", "--direction", "down", "--no-focus"])));
+  });
+
+  it("falls back to a right split of the caller when siblings are gone or the list fails", () => {
+    process.env.HERDR_TEST_LIST = paneList([["w1:p1", 48]]);
+    assert.deepEqual(pickHerdrSplitTarget(["herdr:w1:p7"]), { parent: "w1:p1", direction: "right" });
+    process.env.HERDR_TEST_LIST = "not json";
+    assert.deepEqual(pickHerdrSplitTarget(["herdr:w1:p7"]), { parent: "w1:p1", direction: "right" });
+    process.env.HERDR_TEST_FAIL = "list";
+    assert.deepEqual(pickHerdrSplitTarget(["herdr:w1:p7"]), { parent: "w1:p1", direction: "right" });
   });
 
   it("reports lifecycle states in order and releases only its own source", async () => {

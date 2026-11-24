@@ -716,6 +716,40 @@ interface RunningSubagent {
 /** All currently running subagents, keyed by id. */
 const runningSubagents = new Map<string, RunningSubagent>();
 
+/**
+ * Panes created by spawns or resumes that have not registered in
+ * `runningSubagents` yet, with their creation time. Parallel `subagent` calls
+ * create their panes before any of them registers, so without this the
+ * second one would not see the first as a sibling (and Herdr would split the
+ * caller's pane again). Entries are dropped on registration; entries of
+ * launches that failed expire after LAUNCHING_SURFACE_TTL_MS.
+ */
+const launchingSurfaces = new Map<string, number>();
+const LAUNCHING_SURFACE_TTL_MS = 30_000;
+
+/** Surfaces of this session's live subagents (running or being launched). */
+function liveSiblingSurfaces(now = Date.now()): string[] {
+  const surfaces = new Set<string>();
+  for (const running of runningSubagents.values()) surfaces.add(running.surface);
+  for (const [surface, createdAt] of launchingSurfaces) {
+    if (now - createdAt <= LAUNCHING_SURFACE_TTL_MS) surfaces.add(surface);
+    else launchingSurfaces.delete(surface);
+  }
+  return [...surfaces];
+}
+
+/** Create a pane for a new subagent, placed relative to its live siblings. */
+function createSubagentSurface(name: string): string {
+  const surface = createSurface(name, liveSiblingSurfaces());
+  launchingSurfaces.set(surface, Date.now());
+  return surface;
+}
+
+function registerRunningSubagent(running: RunningSubagent): void {
+  runningSubagents.set(running.id, running);
+  launchingSurfaces.delete(running.surface);
+}
+
 // When this extension is loaded inside a subagent that itself spawns children
 // (e.g. a worker delegating to scout/researcher), `subagent-done.ts` runs in the
 // same process and needs to know whether this session still has children in
@@ -1275,6 +1309,9 @@ export const __test__ = {
   resolveRunningByName,
   uniqueRunningName,
   claimSubagentName,
+  liveSiblingSurfaces,
+  launchingSurfaces,
+  registerRunningSubagent,
   getSpawnRestrictionError,
   getResumeRestrictionError,
   reservedNames,
@@ -1349,7 +1386,7 @@ async function launchSubagent(
   // Use pre-created surface (parallel mode) or create a new one.
   // For new surfaces, pause briefly so the shell is ready before sending the command.
   const surfacePreCreated = !!options?.surface;
-  const surface = options?.surface ?? createSurface(params.name);
+  const surface = options?.surface ?? createSubagentSurface(params.name);
   if (!surfacePreCreated) {
     await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
   }
@@ -1456,7 +1493,7 @@ async function launchSubagent(
       }),
     };
 
-    runningSubagents.set(id, running);
+    registerRunningSubagent(running);
     return running;
   }
 
@@ -1601,7 +1638,7 @@ async function launchSubagent(
     }),
   };
 
-  runningSubagents.set(id, running);
+  registerRunningSubagent(running);
   return running;
 }
 
@@ -2353,7 +2390,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // transcript doesn't block the UI.
         const entryCountBefore = countSessionEntryLines(sessionPath);
 
-        const surface = createSurface(name);
+        const surface = createSubagentSurface(name);
         await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
         // Build pi resume command
@@ -2464,7 +2501,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             startTimeMs: startTime,
           }),
         };
-        runningSubagents.set(id, running);
+        registerRunningSubagent(running);
         startWidgetRefresh();
         startStatusRefresh(pi);
 

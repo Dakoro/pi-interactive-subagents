@@ -10,14 +10,33 @@ function binary(): string {
   return process.env.HERDR_BIN_PATH || "herdr";
 }
 
+/**
+ * Result of the `herdr --version` probe, per CLI binary. The probe is a
+ * blocking process spawn and availability is checked several times per
+ * spawn/message, so it runs once per binary path. The cheap environment
+ * checks are not cached.
+ */
+const binaryAvailability = new Map<string, boolean>();
+
 export function isHerdrAvailable(): boolean {
   if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID || !process.env.HERDR_SOCKET_PATH) return false;
+  const bin = binary();
+  const cached = binaryAvailability.get(bin);
+  if (cached !== undefined) return cached;
+  let available: boolean;
   try {
-    execFileSync(binary(), ["--version"], { ...CLI_OPTIONS, stdio: "ignore" });
-    return true;
+    execFileSync(bin, ["--version"], { ...CLI_OPTIONS, stdio: "ignore" });
+    available = true;
   } catch {
-    return false;
+    available = false;
   }
+  binaryAvailability.set(bin, available);
+  return available;
+}
+
+/** Test hook: forget cached `--version` probes. */
+export function resetHerdrAvailabilityCache(): void {
+  binaryAvailability.clear();
 }
 
 export function isHerdrSurface(surface: string): boolean {
@@ -33,6 +52,47 @@ function paneId(surface: string): string {
 
 function run(args: string[]): string {
   return execFileSync(binary(), args, CLI_OPTIONS);
+}
+
+/**
+ * Choose where a new subagent pane goes so parallel subagents share space
+ * instead of each halving the caller's pane:
+ *   - no live sibling: split the caller's pane to the right (one column);
+ *   - otherwise: split the tallest live sibling downward, so the siblings
+ *     stack in that column and stay roughly the same height.
+ * Heights come from `herdr pane list` (`scroll.viewport_rows`). If the list
+ * cannot be read, or none of the siblings is in it any more, fall back to a
+ * right split of the caller (the previous behavior).
+ */
+export function pickHerdrSplitTarget(
+  siblings: readonly string[],
+): { parent: string; direction: "right" | "down" } {
+  const caller = { parent: process.env.HERDR_PANE_ID!, direction: "right" as const };
+  const siblingIds = siblings.filter(isHerdrSurface).map(paneId);
+  if (siblingIds.length === 0) return caller;
+
+  let panes: any[];
+  try {
+    panes = JSON.parse(run(["pane", "list"]))?.result?.panes;
+  } catch {
+    return caller;
+  }
+  if (!Array.isArray(panes)) return caller;
+
+  const rows = new Map<string, number>();
+  for (const pane of panes) {
+    const id = pane?.pane_id;
+    const viewportRows = pane?.scroll?.viewport_rows;
+    if (typeof id === "string") rows.set(id, typeof viewportRows === "number" ? viewportRows : 0);
+  }
+
+  let best: { id: string; rows: number } | null = null;
+  for (const id of siblingIds) {
+    const r = rows.get(id);
+    if (r === undefined) continue; // closed since
+    if (!best || r > best.rows) best = { id, rows: r };
+  }
+  return best ? { parent: best.id, direction: "down" } : caller;
 }
 
 export function createHerdrSurface(

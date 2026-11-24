@@ -2372,6 +2372,28 @@ describe("subagent interruption", () => {
     }
   });
 
+  it("counts panes still being launched as live siblings, until they register or expire", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const runningMap = testApi.runningSubagents as Map<string, any>;
+    const launching = testApi.launchingSurfaces as Map<string, number>;
+    runningMap.clear();
+    launching.clear();
+    try {
+      runningMap.set("a1", makeRunning({ id: "a1", surface: "herdr:w1:p2" }));
+      launching.set("herdr:w1:p3", 1_000);
+      launching.set("herdr:w1:p9", 1_000 - 31_000); // a failed launch, long ago
+      assert.deepEqual(testApi.liveSiblingSurfaces(1_000).sort(), ["herdr:w1:p2", "herdr:w1:p3"]);
+      assert.equal(launching.has("herdr:w1:p9"), false, "expired entries are dropped");
+
+      testApi.registerRunningSubagent(makeRunning({ id: "b2", surface: "herdr:w1:p3" }));
+      assert.equal(launching.has("herdr:w1:p3"), false);
+      assert.deepEqual(testApi.liveSiblingSurfaces(1_000).sort(), ["herdr:w1:p2", "herdr:w1:p3"]);
+    } finally {
+      runningMap.clear();
+      launching.clear();
+    }
+  });
+
   it("claimSubagentName suffixes explicit names too, and reserves them for parallel spawns", () => {
     const testApi = (subagentsModule as any).__test__;
     const runningMap = testApi.runningSubagents as Map<string, any>;
