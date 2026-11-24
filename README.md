@@ -30,6 +30,8 @@ The Herdr backend:
 - Reports child states as `working`, `idle`, and `blocked` (when `ask_question` awaits a reply), including when the child runs with `--no-extensions`. Reporting registers no additional tools.
 - Pins nested spawns to the same backend and explicitly preserves the working directory on launch and sandboxed resume.
 
+Completion is detected from files, not from the screen. Once the child exits, its launch script writes the exit code to `<session>.exitcode`, and the parent checks that file first. Reading `__SUBAGENT_DONE_<code>__` from the last pane lines is only a fallback for both backends, because a terminal emulator can drop or overwrite that line. If the pane can no longer be read 30 times in a row and no exit file appears, the subagent is reported as "pane lost (outcome unknown)" instead of being watched forever.
+
 The parent widget and session registry remain responsible for result delivery and `subagent_message` resume. Herdr's `idle`/`done` display is not used as proof of task success. No Herdr-wide layout is applied, no worktree isolation is added, and automatic recovery after a Herdr server restart is outside this adaptation. For restricted children, use this extension's saved-loadout resume path rather than assuming a native Herdr resume restores their restrictions.
 
 Bundled model defaults are unchanged (`openrouter/z-ai/glm-5.3`). Set `model` in your local agent definitions or pass a model override to use your configured local provider.

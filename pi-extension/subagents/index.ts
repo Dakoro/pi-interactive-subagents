@@ -12,6 +12,7 @@ import {
   mkdirSync,
   copyFileSync,
   unlinkSync,
+  rmSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import {
@@ -24,6 +25,8 @@ import {
   closeSurface,
   shellEscape,
   readScreen,
+  exitCodeFileFor,
+  buildExitTrailer,
 } from "./mux.ts";
 
 import {
@@ -606,13 +609,23 @@ function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
 function resolveResultPresentation(
   result: Pick<
     SubagentResult,
-    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage"
+    "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage" | "paneLost"
   >,
   name: string,
 ): string {
   // Name is the persistent handle: the same name steers a running subagent or
   // resumes a finished one, so follow-ups always reference it.
   const sessionRef = `\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
+
+  if (result.paneLost) {
+    // The watcher could no longer read the pane and no exit signal arrived.
+    // The child may or may not have finished; its session file is the record.
+    return (
+      `Sub-agent "${name}" lost its pane after ${formatElapsed(result.elapsed)}.\n\n` +
+      `Error: ${result.errorMessage ?? "pane unreadable"}\n\n` +
+      `Its outcome is unknown. Last assistant message in its session:\n\n${result.summary}${sessionRef}`
+    );
+  }
 
   if (result.errorMessage) {
     // Auto-retry exhausted or other agent-loop error. The subagent did not
@@ -649,6 +662,8 @@ interface SubagentResult {
   error?: string;
   /** Provider/agent error message when auto-retry exhausted (overload, rate limit, etc.). */
   errorMessage?: string;
+  /** The watcher lost the pane before any exit signal arrived (outcome unknown). */
+  paneLost?: boolean;
   /** Aggregate usage/model/tool stats parsed from the completed session file. */
   stats?: SessionStats;
 }
@@ -675,6 +690,8 @@ interface RunningSubagent {
   abortController?: AbortController;
   cli?: string;
   sentinelFile?: string;
+  /** File the launch script writes the child's exit code to (primary completion signal). */
+  exitCodeFile?: string;
   statusState: SubagentStatusState;
   /**
    * When true, status transitions (stalled/recovered) do not wake the parent
@@ -1359,7 +1376,9 @@ async function launchSubagent(
     cmdParts.push(shellEscape(params.task));
 
     const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
-    const command = `${cdPrefix}${cmdParts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const exitCodeFile = exitCodeFileFor(sentinelFile);
+    rmSync(exitCodeFile, { force: true });
+    const command = `${cdPrefix}${cmdParts.join(" ")}${buildExitTrailer(exitCodeFile)}`;
 
     const launchScriptName = `${(params.name || "subagent")
       .toLowerCase()
@@ -1389,6 +1408,7 @@ async function launchSubagent(
       launchScriptFile,
       cli: "claude",
       sentinelFile,
+      exitCodeFile,
       interactive: effectiveInteractive,
       statusState: createStatusState({
         source: "claude",
@@ -1502,7 +1522,9 @@ async function launchSubagent(
   const cdPrefix = `cd ${shellEscape(targetCwdForSession)} && `;
 
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
-  const command = `${piCommand}; echo '__SUBAGENT_DONE_'$?'__'`;
+  const exitCodeFile = exitCodeFileFor(subagentSessionFile);
+  rmSync(exitCodeFile, { force: true });
+  const command = `${piCommand}${buildExitTrailer(exitCodeFile)}`;
   const launchScriptName = `${(params.name || "subagent")
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, "")
@@ -1530,6 +1552,7 @@ async function launchSubagent(
     sessionFile: subagentSessionFile,
     launchScriptFile,
     activityFile,
+    exitCodeFile,
     interactive: effectiveInteractive,
     statusState: createStatusState({
       source: "pi",
@@ -1609,6 +1632,16 @@ function deliverPendingQuestion(running: RunningSubagent): void {
   );
 }
 
+/**
+ * Close a finished subagent's pane. Failure is not an error for the result:
+ * the pane may already be gone (closed by hand, or the reason the poll ended).
+ */
+function closeSurfaceQuietly(surface: string): void {
+  try {
+    closeSurface(surface);
+  } catch {}
+}
+
 async function watchSubagent(
   running: RunningSubagent,
   signal: AbortSignal,
@@ -1620,11 +1653,16 @@ async function watchSubagent(
       interval: 1000,
       sessionFile,
       sentinelFile: running.sentinelFile,
+      exitCodeFile: running.exitCodeFile,
       onTick() {
         observeRunningSubagent(running);
         deliverPendingQuestion(running);
       },
     });
+    // The poll may have ended on another signal (e.g. the `.exit` error
+    // sidecar) before the script wrote its exit code; drop it so it can't be
+    // mistaken for the completion of a later resume of the same session.
+    if (running.exitCodeFile) rmSync(running.exitCodeFile, { force: true });
 
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
@@ -1639,9 +1677,13 @@ async function watchSubagent(
       }
 
       if (!summary) {
-        summary = readScreen(surface, 200)
-          .replace(/__SUBAGENT_DONE_\d+__/, "")
-          .trimEnd();
+        try {
+          summary = readScreen(surface, 200)
+            .replace(/__SUBAGENT_DONE_\d+__/, "")
+            .trimEnd();
+        } catch {
+          // Pane already gone (e.g. a lost-pane error): fall through to the default.
+        }
       }
 
       if (!summary) {
@@ -1658,10 +1700,15 @@ async function watchSubagent(
         try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
       }
 
-      closeSurface(surface);
+      closeSurfaceQuietly(surface);
       runningSubagents.delete(running.id);
 
-      return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
+      return {
+        name, task, summary, exitCode: result.exitCode, elapsed,
+        ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+        ...(result.paneLost ? { paneLost: true } : {}),
+        ...(sessionId ? { claudeSessionId: sessionId } : {}),
+      };
     }
 
     // Pi subagent result extraction
@@ -1686,7 +1733,7 @@ async function watchSubagent(
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
-    closeSurface(surface);
+    closeSurfaceQuietly(surface);
     runningSubagents.delete(running.id);
 
     return {
@@ -1698,6 +1745,7 @@ async function watchSubagent(
       exitCode: result.exitCode,
       elapsed,
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+      ...(result.paneLost ? { paneLost: true } : {}),
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
@@ -1943,6 +1991,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                   sessionFile: result.sessionFile,
                   ...(result.sessionId ? { sessionId: result.sessionId } : {}),
                   ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+                  ...(result.paneLost ? { paneLost: true } : {}),
                   ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
                   ...(result.stats ? { stats: result.stats } : {}),
                 },
@@ -2322,7 +2371,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // operate where they did before.
         const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
 
-        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+        // The session file is reused, so drop any exit-code file left by an
+        // earlier run before launching — otherwise it would read as an
+        // immediate completion.
+        const exitCodeFile = exitCodeFileFor(sessionPath);
+        rmSync(exitCodeFile, { force: true });
+        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${buildExitTrailer(exitCodeFile)}`;
         const launchScriptFile = join(
           artifactDir,
           "subagent-scripts",
@@ -2354,6 +2408,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           sessionFile: sessionPath,
           launchScriptFile,
           activityFile,
+          exitCodeFile,
           interactive,
           statusState: createStatusState({
             source: "pi",
@@ -2397,6 +2452,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                   sessionFile: sessionPath,
                   sessionId: resumedSessionId,
                   ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+                  ...(result.paneLost ? { paneLost: true } : {}),
                 },
               },
               { triggerTurn: true, deliverAs: "steer" },
@@ -2486,7 +2542,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // like the in-process extension. Failure: surface the failure reason.
         let header: string;
         if (failed) {
-          const reason = errorMessage ? "failed (provider/agent error)" : `failed (exit ${exitCode})`;
+          const reason = details.paneLost
+            ? "pane lost (outcome unknown)"
+            : errorMessage
+              ? "failed (provider/agent error)"
+              : `failed (exit ${exitCode})`;
           header = `${titleSegment}${theme.fg("error", reason)} ${theme.fg("dim", `· ${elapsed}`)}`;
         } else {
           const toolPart = stats ? `${stats.toolCount} tools · ${elapsed}` : elapsed;
@@ -2515,6 +2575,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           .replace(/\n\nFollow up with subagent_message[\s\S]+$/, "")
           .replace(`Sub-agent "${name}" completed (${elapsed}).\n\n`, "")
           .replace(`Sub-agent "${name}" failed (exit code ${exitCode}).\n\n`, "")
+          .replace(`Sub-agent "${name}" lost its pane after ${elapsed}.\n\n`, "")
           .replace(
             new RegExp(
               `^Sub-agent "${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" failed after ${elapsed} \\(provider/agent error — auto-retry exhausted\\)\\.\\n\\n`,

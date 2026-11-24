@@ -2484,6 +2484,24 @@ describe("subagent interruption", () => {
     assert.doesNotMatch(presentation, /Session id:/);
   });
 
+  it("presents a lost pane as an unknown outcome, not a provider error", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const presentation = testApi.resolveResultPresentation(
+      {
+        exitCode: 1,
+        elapsed: 42,
+        summary: "partial work",
+        errorMessage: "Lost the subagent pane herdr:w1:p9: 30 consecutive reads failed",
+        paneLost: true,
+      },
+      "smoke-2",
+    );
+    assert.match(presentation, /^Sub-agent "smoke-2" lost its pane after 42s/);
+    assert.match(presentation, /outcome is unknown/);
+    assert.match(presentation, /partial work/);
+    assert.doesNotMatch(presentation, /auto-retry exhausted/);
+  });
+
   it("renders a clear provider/agent error when errorMessage is set", () => {
     // Previously, an overload retry-exhaustion produced exitCode 0 with a
     // stale summary — the orchestrator thought the subagent finished

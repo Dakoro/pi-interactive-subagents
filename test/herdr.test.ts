@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import {
   createSurface, createSurfaceSplit, sendCommand, sendLongCommand,
   readScreen, readScreenAsync, closeSurface, getMuxBackend, isMuxAvailable, pollForExit,
+  buildExitTrailer, exitCodeFileFor,
 } from "../pi-extension/subagents/mux.ts";
 import { createHerdrStateReporter } from "../pi-extension/subagents/herdr-state.ts";
 
@@ -112,6 +114,72 @@ else console.log('{}');
     assert.deepEqual(calls().at(-1), ["pane", "run", "w1:p2", `bash '${path}'`]);
     process.env.HERDR_TEST_READ = "__SUBAGENT_DONE_7__";
     assert.deepEqual(await pollForExit("herdr:w1:p2", new AbortController().signal, { interval: 10 }), { reason: "sentinel", exitCode: 7 });
+  });
+
+  it("launch trailer records the exit code in a file, then prints the sentinel", () => {
+    for (const code of [0, 7]) {
+      const file = exitCodeFileFor(join(dir, `session ${code}.jsonl`));
+      const script = `(exit ${code})${buildExitTrailer(file)}`;
+      const out = execFileSync("bash", ["-c", script], { encoding: "utf8" });
+      assert.equal(readFileSync(file, "utf8"), `${code}\n`);
+      assert.equal(existsSync(`${file}.tmp`), false, "temp file must be renamed away");
+      assert.match(out, new RegExp(`__SUBAGENT_DONE_${code}__`));
+      // Neither the script text nor a typed launch line may look like a sentinel.
+      assert.doesNotMatch(script, /__SUBAGENT_DONE_\d+__/);
+      rmSync(file, { force: true });
+    }
+  });
+
+  it("detects completion from the exit-code file when the pane shows no sentinel", async () => {
+    // What smoke-2 looked like: pi had exited, but the sentinel line was not in the pane.
+    process.env.HERDR_TEST_READ = "To resume this session:\npi --session abc\n$ ";
+    const file = exitCodeFileFor(join(dir, "smoke-2.jsonl"));
+    writeFileSync(file, "0\n");
+    const result = await pollForExit("herdr:w1:p2", new AbortController().signal, { interval: 10, exitCodeFile: file });
+    assert.deepEqual(result, { reason: "exitcode", exitCode: 0 });
+    assert.equal(existsSync(file), false, "the exit-code file is consumed");
+  });
+
+  it("ignores a partial exit-code file until it holds an integer", async () => {
+    process.env.HERDR_TEST_READ = "still running";
+    const file = exitCodeFileFor(join(dir, "partial.jsonl"));
+    writeFileSync(file, "");
+    const controller = new AbortController();
+    let ticks = 0;
+    const result = await pollForExit("herdr:w1:p2", controller.signal, {
+      interval: 10,
+      exitCodeFile: file,
+      onTick() {
+        if (++ticks === 3) writeFileSync(file, "3\n");
+      },
+    });
+    assert.deepEqual(result, { reason: "exitcode", exitCode: 3 });
+    assert.ok(ticks >= 3);
+  });
+
+  it("stops waiting with a pane-lost error after repeated read failures", async () => {
+    process.env.HERDR_TEST_FAIL = "read";
+    const result = await pollForExit("herdr:w1:p9", new AbortController().signal, {
+      interval: 5,
+      exitCodeFile: exitCodeFileFor(join(dir, "gone.jsonl")),
+      maxConsecutiveReadFailures: 3,
+    });
+    assert.equal(result.reason, "error");
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.paneLost, true);
+    assert.match(result.errorMessage ?? "", /Lost the subagent pane herdr:w1:p9: 3 consecutive reads failed/);
+  });
+
+  it("prefers a file signal over giving up when the pane is already gone", async () => {
+    process.env.HERDR_TEST_FAIL = "read";
+    const file = exitCodeFileFor(join(dir, "closed-after-exit.jsonl"));
+    writeFileSync(file, "0\n");
+    const result = await pollForExit("herdr:w1:p9", new AbortController().signal, {
+      interval: 5,
+      exitCodeFile: file,
+      maxConsecutiveReadFailures: 1,
+    });
+    assert.deepEqual(result, { reason: "exitcode", exitCode: 0 });
   });
 
   it("reports lifecycle states in order and releases only its own source", async () => {

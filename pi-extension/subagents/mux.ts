@@ -254,13 +254,66 @@ export function closeSurface(surface: string): void {
 
 // ── Exit polling ──
 
+/**
+ * Path of the file a launch script writes the child's exit code to, next to
+ * `base` (the subagent session file, or the Claude sentinel file).
+ */
+export function exitCodeFileFor(base: string): string {
+  return `${base}.exitcode`;
+}
+
+/**
+ * Shell suffix appended to a subagent launch command. After the child exits it
+ * records the exit code in `exitCodeFile` (written to a temp file, then renamed
+ * so a poller never reads a partial write), then prints the terminal sentinel.
+ *
+ * The file is the primary completion signal. The on-screen sentinel is only a
+ * fallback: detecting completion by reading the pane depends on the terminal
+ * emulator keeping that exact line in the last few rows, which is not
+ * guaranteed (a Herdr child whose pi had exited stayed "running" because the
+ * sentinel line never showed up in the pane).
+ *
+ * The sentinel text is built from a variable at runtime, so neither this
+ * script source nor a typed `bash <script>` line can match the sentinel regex.
+ */
+export function buildExitTrailer(exitCodeFile: string): string {
+  const file = shellEscape(exitCodeFile);
+  const tmp = shellEscape(`${exitCodeFile}.tmp`);
+  return (
+    `; __pi_subagent_code=$?; ` +
+    `printf '%s\\n' "$__pi_subagent_code" > ${tmp} && mv -f ${tmp} ${file}; ` +
+    `echo "__SUBAGENT_DONE_\${__pi_subagent_code}__"`
+  );
+}
+
+/**
+ * Read and consume an exit-code file. Returns null when it is absent or not
+ * (yet) a valid integer; a valid file is deleted so it fires once.
+ */
+function consumeExitCodeFile(exitCodeFile: string): number | null {
+  try {
+    if (!existsSync(exitCodeFile)) return null;
+    const raw = readFileSync(exitCodeFile, "utf-8").trim();
+    if (!/^\d+$/.test(raw)) return null;
+    rmSync(exitCodeFile, { force: true });
+    return Number.parseInt(raw, 10);
+  } catch {
+    return null;
+  }
+}
+
+/** Default number of consecutive failed pane reads before giving up. */
+export const DEFAULT_MAX_CONSECUTIVE_READ_FAILURES = 30;
+
 export interface PollResult {
   /** How the subagent exited */
-  reason: "done" | "sentinel" | "error";
+  reason: "done" | "sentinel" | "exitcode" | "error";
   /** Shell exit code (from sentinel). 0 for file-based exits. */
   exitCode: number;
   /** Error message if reason is "error" (auto-retry exhausted, provider overload, etc.) */
   errorMessage?: string;
+  /** True when the poll gave up because the pane could no longer be read. */
+  paneLost?: boolean;
 }
 
 /**
@@ -283,12 +336,18 @@ function interpretExitSidecar(data: any): PollResult {
   return { reason: "done", exitCode: 0 };
 }
 
-export const __pollForExitTest__ = { interpretExitSidecar };
+export const __pollForExitTest__ = { interpretExitSidecar, consumeExitCodeFile };
 
 /**
- * Poll until the subagent exits. Checks for a `.exit` sidecar file first
- * (written by the error path), falling back to the terminal sentinel for
- * clean-completion and crash detection.
+ * Poll until the subagent exits. Signals, in order:
+ *   1. `.exit` sidecar (written by the child's error path, carries the error);
+ *   2. exit-code file (written by the launch script once the child exits);
+ *   3. Claude sentinel file (written by the plugin Stop hook);
+ *   4. terminal sentinel read from the pane (fallback).
+ *
+ * If the pane cannot be read `maxConsecutiveReadFailures` times in a row (it
+ * was closed by hand, or the multiplexer lost it) and no file signal has
+ * appeared, the poll ends with an error instead of waiting forever.
  */
 export async function pollForExit(
   surface: string,
@@ -297,10 +356,15 @@ export async function pollForExit(
     interval: number;
     sessionFile?: string;
     sentinelFile?: string;
+    exitCodeFile?: string;
+    maxConsecutiveReadFailures?: number;
     onTick?: (elapsed: number) => void;
   },
 ): Promise<PollResult> {
   const start = Date.now();
+  const maxReadFailures = options.maxConsecutiveReadFailures ?? DEFAULT_MAX_CONSECUTIVE_READ_FAILURES;
+  let consecutiveReadFailures = 0;
+  let lastReadError = "";
 
   for (;;) {
     if (signal.aborted) {
@@ -319,6 +383,12 @@ export async function pollForExit(
       } catch {}
     }
 
+    // Exit-code file written by the launch script after the child exits.
+    if (options.exitCodeFile) {
+      const code = consumeExitCodeFile(options.exitCodeFile);
+      if (code !== null) return { reason: "exitcode", exitCode: code };
+    }
+
     // Check Claude sentinel file (written by plugin Stop hook)
     if (options.sentinelFile) {
       try {
@@ -331,12 +401,15 @@ export async function pollForExit(
     // Slow path: read terminal screen for sentinel (crash detection)
     try {
       const screen = await readScreenAsync(surface, 5);
+      consecutiveReadFailures = 0;
       const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
       if (match) {
         return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
       }
-    } catch {
-      // Surface may have been destroyed — check if .exit file appeared in the meantime
+    } catch (err: any) {
+      consecutiveReadFailures++;
+      lastReadError = String(err?.stderr || err?.message || err).trim();
+      // Surface may have been destroyed — check if a file signal appeared in the meantime
       if (options.sessionFile) {
         try {
           const exitFile = `${options.sessionFile}.exit`;
@@ -346,6 +419,21 @@ export async function pollForExit(
             return interpretExitSidecar(data);
           }
         } catch {}
+      }
+      if (options.exitCodeFile) {
+        const code = consumeExitCodeFile(options.exitCodeFile);
+        if (code !== null) return { reason: "exitcode", exitCode: code };
+      }
+      if (consecutiveReadFailures >= maxReadFailures) {
+        return {
+          reason: "error",
+          exitCode: 1,
+          paneLost: true,
+          errorMessage:
+            `Lost the subagent pane ${surface}: ${consecutiveReadFailures} consecutive reads failed ` +
+            `and no exit signal was written. The pane was probably closed or the multiplexer ` +
+            `lost it.${lastReadError ? ` Last error: ${lastReadError.slice(0, 300)}` : ""}`,
+        };
       }
     }
 
