@@ -1430,6 +1430,87 @@ describe("subagent discovery", () => {
     });
   });
 
+  it("loads an agent by its name: field, not by its file name", async () => {
+    await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
+      writeAgentFile(
+        projectAgentsDir,
+        "code-review",
+        ["name: reviewer", "tools: read", "model: anthropic/test-reviewer"].join("\n"),
+      );
+
+      const listed = testApi.discoverAgentDefinitions().map((a: any) => a.name);
+      assert.ok(listed.includes("reviewer"), "expected the agent to be listed as 'reviewer'");
+      assert.equal(listed.includes("code-review"), false);
+
+      // Listing, permission and loading must agree on the same key.
+      const loaded = testApi.loadAgentDefaults("reviewer");
+      assert.ok(loaded, "expected 'reviewer' to load");
+      assert.equal(loaded.tools, "read");
+      assert.equal(loaded.model, "anthropic/test-reviewer");
+      assert.equal(testApi.getSpawnRestrictionError("reviewer", loaded), null);
+
+      // The file name is not an alias.
+      assert.equal(testApi.loadAgentDefaults("code-review"), null);
+    });
+  });
+
+  it("falls back to the file name when name: is absent", async () => {
+    await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
+      writeAgentFile(projectAgentsDir, "nameless-agent", "tools: read");
+      assert.equal(testApi.loadAgentDefaults("nameless-agent")?.tools, "read");
+    });
+  });
+
+  it("refuses to spawn an agent without a tool allowlist", async () => {
+    await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
+      writeAgentFile(projectAgentsDir, "no-tools-agent", ["name: no-tools-agent", "auto-exit: true"].join("\n"));
+
+      const defs = testApi.loadAgentDefaults("no-tools-agent");
+      assert.match(testApi.getSpawnRestrictionError("no-tools-agent", defs), /declares no `tools:`/);
+      assert.match(testApi.getSpawnRestrictionError("ghost", null), /could not be loaded/);
+
+      // The tool returns the error before touching the multiplexer or session.
+      const { api, registeredTools } = createMockExtensionApi();
+      (subagentsModule as any).default(api);
+      const subagentTool = registeredTools.find((tool) => tool.name === "subagent");
+      const result = await subagentTool.execute("call-1", { agent: "no-tools-agent", task: "do it" });
+      assert.equal(result.details?.error, "agent not restricted");
+      assert.match(result.content[0].text, /Refusing to launch it unrestricted/);
+    });
+  });
+
+  it("allows a spawn-only coordinator and claude-cli agents without tools:", () => {
+    // subagent_agents alone yields an allowlist (spawning tools + ask_question).
+    assert.equal(testApi.getSpawnRestrictionError("coordinator", { subagentAgents: ["scout"] }), null);
+    // tools: is not applied to the Claude Code CLI path, so it is not required there.
+    assert.equal(testApi.getSpawnRestrictionError("cc", { cli: "claude" }), null);
+  });
+
+  it("bundled agents all pass the spawn restriction check", () => {
+    for (const name of ["scout", "researcher", "worker"]) {
+      assert.equal(testApi.getSpawnRestrictionError(name, testApi.loadAgentDefaults(name)), null, name);
+    }
+  });
+
+  it("refuses to resume a loadout without a tool allowlist", () => {
+    const base = {
+      agent: "x",
+      model: null,
+      thinking: null,
+      systemPromptMode: null,
+      identity: null,
+      spawnable: null,
+      autoExit: true,
+      cwd: null,
+      agentDir: null,
+    };
+    assert.match(
+      testApi.getResumeRestrictionError("x", { ...base, toolAllowlist: null }),
+      /no tool allowlist/,
+    );
+    assert.equal(testApi.getResumeRestrictionError("x", { ...base, toolAllowlist: "read,ask_question" }), null);
+  });
+
   it("lets a hidden project agent shadow a visible global agent", async () => {
     await withIsolatedAgentEnv(async ({ projectAgentsDir, globalAgentsDir }) => {
       writeAgentFile(
@@ -2213,6 +2294,50 @@ describe("subagent interruption", () => {
       assert.equal(testApi.uniqueRunningName("scout"), "scout-2");
       reserved.add("scout-2");
       assert.equal(testApi.uniqueRunningName("scout"), "scout-3");
+    } finally {
+      runningMap.clear();
+      reserved.clear();
+    }
+  });
+
+  it("claimSubagentName suffixes explicit names too, and reserves them for parallel spawns", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const runningMap = testApi.runningSubagents as Map<string, any>;
+    const reserved = testApi.reservedNames as Set<string>;
+    runningMap.clear();
+    reserved.clear();
+
+    try {
+      // Free explicit name: kept as-is (trimmed), and reserved.
+      assert.deepEqual(testApi.claimSubagentName("  dark-mode ", "worker"), {
+        name: "dark-mode",
+        requested: "dark-mode",
+        renamed: false,
+      });
+      assert.ok(reserved.has("dark-mode"));
+
+      // A second, parallel spawn asking for the same explicit name.
+      assert.deepEqual(testApi.claimSubagentName("dark-mode", "worker"), {
+        name: "dark-mode-2",
+        requested: "dark-mode",
+        renamed: true,
+      });
+
+      // An explicit name taken by a running subagent.
+      reserved.clear();
+      runningMap.set("a1", makeRunning({ id: "a1", name: "dark-mode", surface: "a1" }));
+      assert.equal(testApi.claimSubagentName("dark-mode", "worker").name, "dark-mode-2");
+
+      // An explicit name taken by a finished subagent in the registry.
+      reserved.clear();
+      runningMap.clear();
+      const registryNames = new Set(["dark-mode"]);
+      assert.equal(testApi.claimSubagentName("dark-mode", "worker", registryNames).name, "dark-mode-2");
+
+      // Omitted or blank name falls back to the agent name.
+      reserved.clear();
+      assert.equal(testApi.claimSubagentName(undefined, "scout").name, "scout");
+      assert.equal(testApi.claimSubagentName("   ", "scout").name, "scout-2");
     } finally {
       runningMap.clear();
       reserved.clear();

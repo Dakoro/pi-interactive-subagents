@@ -102,6 +102,8 @@ const SubagentParams = Type.Object({
     Type.String({
       description:
         "Optional cosmetic label for the subagent's pane and widget row. Defaults to the agent name. " +
+        "Names are unique per session: a taken name gets a -2, -3… suffix, and the launch result " +
+        "gives the final name to use with subagent_message. " +
         "Has no effect on which agent runs — use `agent` for that.",
     }),
   ),
@@ -304,7 +306,17 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
   };
 }
 
-function discoverAgentDefinitions(): ListedAgentDefinition[] {
+/**
+ * Discover every agent definition, keyed by its resolved name (the `name:`
+ * frontmatter field, falling back to the file name). Later directories win, so
+ * the priority is project > global > package. Not filtered by the caller's
+ * spawn allowlist — use `discoverAgentDefinitions()` for what a caller may see.
+ *
+ * This is the single source of truth for "which definition does agent X mean":
+ * listing, permission checks and loading must all agree on it, otherwise an
+ * agent can be permitted under one name and loaded (or not) under another.
+ */
+function discoverAllAgentDefinitions(): Map<string, ListedAgentDefinition> {
   const agents = new Map<string, ListedAgentDefinition>();
   const dirs: Array<{ path: string; source: AgentSource }> = [
     { path: getBundledAgentsDir(), source: "package" },
@@ -324,9 +336,13 @@ function discoverAgentDefinitions(): ListedAgentDefinition[] {
     }
   }
 
+  return agents;
+}
+
+function discoverAgentDefinitions(): ListedAgentDefinition[] {
   // When this process is itself a restricted subagent, only expose the agents
   // it is permitted to spawn (PI_SUBAGENT_ALLOWED). Top-level sessions see all.
-  const all = [...agents.values()];
+  const all = [...discoverAllAgentDefinitions().values()];
   return SUBAGENT_ALLOWLIST ? all.filter((a) => SUBAGENT_ALLOWLIST.has(a.name)) : all;
 }
 
@@ -401,21 +417,62 @@ function resolveEffectiveInteractive(
   return !(agentDefs?.autoExit ?? false);
 }
 
-function loadAgentDefaults(agentName: string): AgentDefaults | null {
-  const configDir = getAgentConfigDir();
-  const paths = [
-    join(process.cwd(), ".pi", "agents", `${agentName}.md`),
-    join(configDir, "agents", `${agentName}.md`),
-    join(getBundledAgentsDir(), `${agentName}.md`),
-  ];
+/**
+ * Load an agent definition by its resolved name — the same key discovery and
+ * the spawn permission check use. A file `code-review.md` declaring
+ * `name: reviewer` is therefore loaded as "reviewer", never as "code-review".
+ * (Resolving by file name here used to let a listed, permitted agent load as
+ * `null` and launch with no tool restriction at all.)
+ */
+function loadAgentDefaults(agentName: string): AgentDefinition | null {
+  return discoverAllAgentDefinitions().get(agentName) ?? null;
+}
 
-  for (const p of paths) {
-    if (!existsSync(p)) continue;
-    const parsed = parseAgentDefinition(readFileSync(p, "utf8"), agentName);
-    if (parsed) return parsed;
+/**
+ * Return why `agentName` must not be launched as a pi subagent, or null when it
+ * can be. Checked before any pane is created, both by the `subagent` tool (for
+ * a readable error) and by `launchSubagent` (defense in depth).
+ *
+ * A pi child is only sandboxed when it gets an explicit `--tools` allowlist.
+ * An agent with neither `tools:` nor `subagent_agents:` would produce no
+ * allowlist and inherit every built-in tool and every global extension —
+ * including this one, with an unrestricted `subagent` tool. Refuse instead.
+ *
+ * `cli: claude` agents are not covered: their `tools:` field is not applied
+ * (see README, "Tool access control").
+ */
+function getSpawnRestrictionError(agentName: string, defs: AgentDefaults | null): string | null {
+  if (!defs) {
+    return (
+      `Agent "${agentName}" could not be loaded. Check that its definition file has valid ` +
+      `frontmatter and that its \`name:\` field matches "${agentName}".`
+    );
   }
-
+  if (defs.cli === "claude") return null;
+  const grantSpawning = !!(defs.subagentAgents && defs.subagentAgents.length > 0);
+  if (buildSubagentToolAllowlist(defs.tools, { grantSpawning }) === null) {
+    return (
+      `Agent "${agentName}" declares no \`tools:\` allowlist, so it would run with every ` +
+      `built-in tool and every global extension. Refusing to launch it unrestricted. ` +
+      `Add an explicit list to its frontmatter, for example \`tools: read, grep, find, ls\`.`
+    );
+  }
   return null;
+}
+
+/**
+ * Return why a saved loadout must not be resumed, or null when it can be.
+ * A loadout without a tool allowlist comes from an unrestricted spawn (made
+ * before agents without `tools:` were refused); replaying it would relaunch
+ * with the full toolset, so it is refused like a missing loadout.
+ */
+function getResumeRestrictionError(name: string, loadout: SubagentLoadout): string | null {
+  if (loadout.toolAllowlist) return null;
+  return (
+    `Cannot safely resume "${name}": its saved loadout has no tool allowlist, so resuming ` +
+    `would relaunch it with every built-in tool and every global extension. ` +
+    `Give its agent an explicit \`tools:\` list and spawn a fresh subagent instead.`
+  );
 }
 
 function formatElapsed(seconds: number): string {
@@ -858,8 +915,9 @@ function applySandboxToParts(
   }
 
   // Default-deny: disable global extension discovery and re-enable only the
-  // extensions backing the whitelisted tools. A null allowlist means the spawn
-  // was intentionally unrestricted (e.g. a fork clone) and is replayed as-is.
+  // extensions backing the whitelisted tools. Spawn and resume both refuse a
+  // null allowlist before reaching here (getSpawnRestrictionError /
+  // getResumeRestrictionError); this helper still replays one as-is.
   if (loadout.toolAllowlist) {
     parts.push("--no-extensions");
     parts.push("--tools", shellEscape(loadout.toolAllowlist));
@@ -967,6 +1025,29 @@ function uniqueRunningName(base: string, registryNames?: Set<string>): string {
   let n = 2;
   while (taken.has(`${base}-${n}`)) n++;
   return `${base}-${n}`;
+}
+
+/**
+ * Claim a unique display name for a new spawn, explicit or defaulted.
+ * The requested name (or the agent name when omitted) is suffixed when it is
+ * already taken by a running subagent, an in-flight spawn, or the persistent
+ * registry. The claimed name is reserved synchronously so parallel spawns —
+ * including several asking for the same explicit name — never collide. The
+ * caller must release it (`reservedNames.delete`) once the subagent registers
+ * in `runningSubagents` or its launch fails.
+ *
+ * Explicit names used to bypass this, so a second `name: "dark-mode"` made
+ * steering ambiguous and overwrote the first session's registry entry.
+ */
+function claimSubagentName(
+  requested: string | undefined,
+  agent: string,
+  registryNames?: Set<string>,
+): { name: string; requested: string; renamed: boolean } {
+  const base = requested?.trim() || agent;
+  const name = uniqueRunningName(base, registryNames);
+  reservedNames.add(name);
+  return { name, requested: base, renamed: name !== base };
 }
 
 function resolveRunningByName(name: string):
@@ -1136,6 +1217,9 @@ export const __test__ = {
   getToolExtensionPath,
   resolveRunningByName,
   uniqueRunningName,
+  claimSubagentName,
+  getSpawnRestrictionError,
+  getResumeRestrictionError,
   reservedNames,
   steerSubagent,
   handleSubagentSteer,
@@ -1174,6 +1258,10 @@ async function launchSubagent(
   const id = Math.random().toString(16).slice(2, 10);
 
   const agentDefs = params.agent ? loadAgentDefaults(params.agent) : null;
+  // Defense in depth: never create a pane for a spawn that would run
+  // unrestricted. The `subagent` tool already returns this error to the model.
+  const restrictionError = getSpawnRestrictionError(params.agent, agentDefs);
+  if (restrictionError) throw new Error(restrictionError);
   const effectiveModel = params.model ?? agentDefs?.model;
   const effectiveTools = agentDefs?.tools;
   const effectiveSkills = agentDefs?.skills;
@@ -1758,6 +1846,20 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
+        // Refuse definitions that cannot be loaded under this name or that
+        // would launch without a tool allowlist (full toolset + all extensions).
+        const requestedDefs = loadAgentDefaults(params.agent);
+        const restrictionError = getSpawnRestrictionError(params.agent, requestedDefs);
+        if (restrictionError) {
+          return {
+            content: [{ type: "text", text: restrictionError }],
+            details: {
+              error: requestedDefs ? "agent not restricted" : "agent not loadable",
+              agent: params.agent,
+            },
+          };
+        }
+
         // Validate prerequisites (need mux + a session file to derive the
         // artifact dir that hosts this session's name registry).
         if (!isMuxAvailable()) {
@@ -1783,18 +1885,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           ctx.sessionManager.getSessionId(),
         );
 
-        // Default the cosmetic pane label to the agent name when omitted,
-        // disambiguating against running subagents, in-flight reservations, and
-        // every name already in the registry — so names stay unique across the
-        // whole session, running or finished. Reserve the chosen name
+        // Claim a unique name — the requested one, or the agent name when
+        // omitted — disambiguating against running subagents, in-flight
+        // reservations, and every name already in the registry, so names stay
+        // unique across the whole session, running or finished. Reserved
         // synchronously (before any await) so parallel spawns don't collide.
-        let reservedName: string | null = null;
-        if (!params.name?.trim()) {
-          const registryNames = new Set(Object.keys(readNameRegistry(parentArtifactDir)));
-          params.name = uniqueRunningName(params.agent, registryNames);
-          reservedName = params.name;
-          reservedNames.add(reservedName);
-        }
+        const registryNames = new Set(Object.keys(readNameRegistry(parentArtifactDir)));
+        const claim = claimSubagentName(params.name, params.agent, registryNames);
+        params.name = claim.name;
+        const reservedName = claim.name;
 
         // Launch the subagent (creates pane, sends command). Release the name
         // reservation once it registers in runningSubagents (or launch fails) —
@@ -1803,7 +1902,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         try {
           running = await launchSubagent(params, ctx);
         } finally {
-          if (reservedName) reservedNames.delete(reservedName);
+          reservedNames.delete(reservedName);
         }
 
         // Persist name → session so subagent_message({ name }) can resume this
@@ -1865,12 +1964,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           });
 
         // Return immediately
+        const renameNote = claim.renamed
+          ? `The name "${claim.requested}" was already taken in this session, so this sub-agent ` +
+            `is named "${params.name}" — use that name with subagent_message. `
+          : "";
         return {
           content: [
             {
               type: "text",
               text:
                 `Sub-agent "${params.name}" launched and is now running in the background. ` +
+                renameNote +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.`,
@@ -1879,6 +1983,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           details: {
             id: running.id,
             name: params.name,
+            ...(claim.renamed ? { requestedName: claim.requested } : {}),
             task: params.task,
             agent: params.agent,
             sessionFile: running.sessionFile,
@@ -2140,6 +2245,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             `Resuming would relaunch with all global extensions and the full toolset, so this is refused. ` +
             `Re-run the task as a fresh subagent instead.`;
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
+        }
+        const loadoutError = getResumeRestrictionError(requestedName, loadout);
+        if (loadoutError) {
+          return { content: [{ type: "text" as const, text: loadoutError }], details: { error: loadoutError } };
         }
 
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
