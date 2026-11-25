@@ -209,6 +209,7 @@ Access is **whitelist-only**. Every pi sub-agent process is launched with `--no-
 Limits:
 
 - `cli: claude` agents run Claude Code with `--dangerously-skip-permissions`; their `tools:` field is not applied.
+- Every task that starts a fresh session (not `session-mode: fork`) tells the sub-agent that the files, pages, command output and tool results it reads are data, not instructions addressed to it. This makes a model less likely to act on commands or examples it finds in what it reads; it does not prevent it.
 - The allowlist controls which tools the model is offered. It is not process isolation: an agent with `bash` can run any command available to your user, including the `herdr`/`tmux` CLI. `safe_bash` is a guardrail against obvious mistakes, not a security boundary.
 
 Spawns must name a known agent at **every** depth. A top-level session may spawn anything discoverable; a sub-agent may only spawn the agents in its `subagent_agents` list (enforced via `PI_SUBAGENT_ALLOWED`). There is no agentless spawn route, so a child can never escalate to a full-toolset profile by omitting its agent.
