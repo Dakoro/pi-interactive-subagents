@@ -99,6 +99,16 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 | `model` | string | agent's model | Override the model for this spawn |
 | `cwd` | string | agent's `cwd` | Working directory (see [Role folders](#role-folders)) |
 
+### Concurrency limit
+
+A pi session runs at most **10** sub-agent processes at a time. Set `PI_SUBAGENT_MAX_CONCURRENT` to change it (a positive integer; anything else means 10). Spawns and resumes past the limit are **queued**: the call returns right away with the queue position, the widget lists the queued sub-agents, and each one starts in arrival order when a running sub-agent finishes. Its result arrives as a steer message like any other.
+
+- A queued sub-agent keeps its name reserved, but it cannot receive messages until it has started: `subagent_message` returns its queue position instead.
+- A sub-agent counts against the limit until its process exits, including while it waits for an `ask_question` answer, or, for an interactive sub-agent, until you close its pane.
+- The limit is per pi process. A worker that spawns its own children has its own limit, so a tree of agents can run more processes in total. Size the limit to the parallel requests your model server can serve.
+- A worker whose children are still queued does not auto-exit.
+- When the session ends, queued sub-agents are dropped without starting.
+
 ### Messaging
 
 `subagent_message` is addressed **by name only**. Names are unique per session and persist after a sub-agent finishes, so the same name works either way:

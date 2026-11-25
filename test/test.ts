@@ -2969,3 +2969,76 @@ describe("tmux.ts", () => {
     });
   });
 });
+
+describe("subagent concurrency cap (tool flow)", () => {
+  const ENV_KEYS = [
+    "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_BIN_PATH",
+    "PI_SUBAGENT_MAX_CONCURRENT", "PI_SUBAGENT_MUX",
+  ];
+
+  it("queues spawns past the cap, keeps their names reserved, and refuses messages to them", async () => {
+    const testApi = (subagentsModule as any).__test__;
+    const scheduler = testApi.launchScheduler;
+    const reserved = testApi.reservedNames as Set<string>;
+    const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+
+    await withIsolatedAgentEnv(async ({ projectDir, projectAgentsDir }) => {
+      // A fake Herdr environment so the mux check passes; nothing is launched.
+      process.env.HERDR_ENV = "1";
+      process.env.HERDR_PANE_ID = "w1:p1";
+      process.env.HERDR_SOCKET_PATH = join(projectDir, "herdr.sock");
+      process.env.HERDR_BIN_PATH = "/bin/true";
+      delete process.env.PI_SUBAGENT_MUX;
+      process.env.PI_SUBAGENT_MAX_CONCURRENT = "1";
+      writeAgentFile(projectAgentsDir, "cap-agent", ["name: cap-agent", "tools: read", "auto-exit: true"].join("\n"));
+
+      const hold = scheduler.tryAcquire(); // the one running subagent
+      assert.ok(hold, "expected a free slot");
+      try {
+        const { api, registeredTools } = createMockExtensionApi();
+        (subagentsModule as any).default(api);
+        const spawn = registeredTools.find((t) => t.name === "subagent");
+        const message = registeredTools.find((t) => t.name === "subagent_message");
+        const ctx = {
+          sessionManager: {
+            getSessionFile: () => join(projectDir, "parent.jsonl"),
+            getSessionDir: () => projectDir,
+            getSessionId: () => "parent-session",
+          },
+        };
+
+        const first = await spawn.execute("c1", { agent: "cap-agent", task: "one", name: "dup" }, undefined, undefined, ctx);
+        assert.equal(first.details.status, "queued");
+        assert.equal(first.details.position, 1);
+        assert.equal(first.details.maxConcurrent, 1);
+        assert.match(first.content[0].text, /is queued \(position 1\)/);
+        assert.doesNotMatch(first.content[0].text, /launched and is now running/);
+
+        // The queued launch keeps its name: a second "dup" is suffixed.
+        const second = await spawn.execute("c2", { agent: "cap-agent", task: "two", name: "dup" }, undefined, undefined, ctx);
+        assert.equal(second.details.name, "dup-2");
+        assert.equal(second.details.position, 2);
+        assert.ok(reserved.has("dup") && reserved.has("dup-2"));
+
+        const steer = await message.execute("c3", { name: "dup", message: "hurry" }, undefined, undefined, ctx);
+        assert.equal(steer.details.error, "queued");
+        assert.match(steer.content[0].text, /queued \(position 1\) and has not started yet/);
+
+        // A worker with queued children must not auto-exit.
+        const childCount = (globalThis as any)[Symbol.for("pi-subagents/running-children-count")]();
+        assert.equal(childCount, 3);
+
+        const lines = testApi.renderSubagentWidgetLines([], 70, scheduler.queued()).join("\n");
+        assert.match(lines, /0 running · 2 queued/);
+        assert.match(lines, /dup \(cap-agent\)/);
+        assert.match(lines, /dup-2 \(cap-agent\)/);
+      } finally {
+        for (const job of scheduler.cancelAll()) reserved.delete(job.name);
+        hold!();
+      }
+    });
+
+    for (const [k, v] of Object.entries(savedEnv)) restoreEnvVar(k, v);
+    assert.equal(scheduler.activeCount, 0);
+  });
+});

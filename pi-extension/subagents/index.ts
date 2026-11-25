@@ -64,6 +64,7 @@ import {
   type SubagentActivityState,
 } from "./activity.ts";
 import { clearSteerDir, takeSteerMessages, writeSteerMessage } from "./steer.ts";
+import { LaunchScheduler, type ReleaseSlot } from "./concurrency.ts";
 
 /** Absolute path to `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
 const SUBAGENTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -725,6 +726,13 @@ const runningSubagents = new Map<string, RunningSubagent>();
  * launches that failed expire after LAUNCHING_SURFACE_TTL_MS.
  */
 const launchingSurfaces = new Map<string, number>();
+
+/**
+ * Slots for subagent processes launched by this pi process (spawns and
+ * resumes). Past PI_SUBAGENT_MAX_CONCURRENT (default 10), launches wait in a
+ * FIFO queue. See concurrency.ts.
+ */
+const launchScheduler = new LaunchScheduler(undefined, () => updateWidget());
 const LAUNCHING_SURFACE_TTL_MS = 30_000;
 
 /** Surfaces of this session's live subagents (running or being launched). */
@@ -757,7 +765,10 @@ function registerRunningSubagent(running: RunningSubagent): void {
 // report back. Expose a live count through a process-global symbol that both
 // modules share. (subagent-done.ts reads it; if absent it assumes zero.)
 const RUNNING_CHILDREN_COUNT_KEY = Symbol.for("pi-subagents/running-children-count");
-(globalThis as any)[RUNNING_CHILDREN_COUNT_KEY] = () => runningSubagents.size;
+// Queued launches count too: a worker whose children are still waiting for a
+// slot must not auto-exit.
+(globalThis as any)[RUNNING_CHILDREN_COUNT_KEY] = () =>
+  Math.max(runningSubagents.size, launchScheduler.activeCount) + launchScheduler.queuedCount;
 
 // ── Widget management ──
 
@@ -839,10 +850,17 @@ function borderBottom(width: number): string {
   return `${ACCENT}╰${"─".repeat(inner)}╯${RST}`;
 }
 
-function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): string[] {
+/** Queued launches shown individually in the widget before collapsing. */
+const MAX_QUEUED_WIDGET_LINES = 3;
+
+function renderSubagentWidgetLines(
+  agents: RunningSubagent[],
+  width: number,
+  queued: ReadonlyArray<{ name: string; agent?: string; queuedAt: number }> = [],
+): string[] {
   const count = agents.length;
   const title = "Subagents";
-  const info = `${count} running`;
+  const info = queued.length > 0 ? `${count} running · ${queued.length} queued` : `${count} running`;
 
   const lines: string[] = [borderTop(title, info, width)];
 
@@ -861,6 +879,15 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
     lines.push(borderLine(left, right, width));
   }
 
+  for (const job of queued.slice(0, MAX_QUEUED_WIDGET_LINES)) {
+    const agentTag = job.agent && job.agent !== job.name ? ` (${job.agent})` : "";
+    const left = ` ⏸ ${formatElapsedMMSS(job.queuedAt)}  ${job.name}${agentTag} `;
+    lines.push(borderLine(left, " queued ", width));
+  }
+  if (queued.length > MAX_QUEUED_WIDGET_LINES) {
+    lines.push(borderLine(` … ${queued.length - MAX_QUEUED_WIDGET_LINES} more queued `, "", width));
+  }
+
   lines.push(borderBottom(width));
   return lines;
 }
@@ -868,7 +895,7 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
 function updateWidget() {
   if (!latestCtx?.hasUI) return;
 
-  if (runningSubagents.size === 0) {
+  if (runningSubagents.size === 0 && launchScheduler.queuedCount === 0) {
     latestCtx.ui.setWidget("subagent-status", undefined);
     if (widgetInterval) {
       clearInterval(widgetInterval);
@@ -884,7 +911,11 @@ function updateWidget() {
       return {
         invalidate() {},
         render(width: number) {
-          return renderSubagentWidgetLines(Array.from(runningSubagents.values()), width);
+          return renderSubagentWidgetLines(
+            Array.from(runningSubagents.values()),
+            width,
+            launchScheduler.queued(),
+          );
         },
       };
     },
@@ -1292,6 +1323,7 @@ function resolveResumeLaunchBehavior(): { autoExit: boolean; interactive: boolea
 }
 
 export const __test__ = {
+  launchScheduler,
   borderLine,
   getShellReadyDelayMs,
   renderSubagentWidgetLines,
@@ -1861,6 +1893,158 @@ async function watchSubagent(
 
 export default function subagentsExtension(pi: ExtensionAPI) {
   latestPi = pi;
+
+  /**
+   * Launch a spawn that holds a concurrency slot, register its name, and
+   * watch it in the background. The slot is released when the subagent
+   * finishes, or right away if the launch throws.
+   */
+  async function startSpawn(
+    params: Static<typeof SubagentParams>,
+    ctx: ExtensionContext,
+    parentArtifactDir: string,
+    release: ReleaseSlot,
+  ): Promise<RunningSubagent> {
+    let running: RunningSubagent;
+    try {
+      running = await launchSubagent(params, ctx);
+    } catch (err) {
+      release();
+      throw err;
+    }
+
+    // Persist name → session so subagent_message({ name }) can resume this
+    // subagent after it finishes (and after a pi restart). Done at launch,
+    // not completion, so the handle exists even if the parent dies mid-run.
+    registerName(parentArtifactDir, running.name, {
+      sessionFile: running.sessionFile,
+      sessionId: getSessionId(running.sessionFile),
+    });
+
+    // Create a separate AbortController for the watcher
+    // (the tool's signal completes when we return)
+    const watcherAbort = new AbortController();
+    running.abortController = watcherAbort;
+
+    // Start widget refresh and status supervision when the first agent launches
+    startWidgetRefresh();
+    startStatusRefresh(pi);
+
+    // Fire-and-forget: start watching in background
+    watchSubagent(running, watcherAbort.signal)
+      .then((result) => {
+        updateWidget(); // reflect removal from Map immediately
+
+        const presentation = resolveResultPresentation(result, running.name);
+
+        pi.sendMessage(
+          {
+            customType: "subagent_result",
+            content: presentation,
+            display: true,
+            details: {
+              name: running.name,
+              task: running.task,
+              agent: running.agent,
+              exitCode: result.exitCode,
+              elapsed: result.elapsed,
+              sessionFile: result.sessionFile,
+              ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+              ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+              ...(result.paneLost ? { paneLost: true } : {}),
+              ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
+              ...(result.stats ? { stats: result.stats } : {}),
+            },
+          },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+      })
+      .catch((err) => {
+        updateWidget();
+        pi.sendMessage(
+          {
+            customType: "subagent_result",
+            content: `Sub-agent "${running.name}" error: ${err?.message ?? String(err)}`,
+            display: true,
+            details: { name: running.name, task: running.task, error: err?.message },
+          },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+      })
+      .finally(release);
+
+    return running;
+  }
+
+  function spawnLaunchedResult(
+    params: Static<typeof SubagentParams>,
+    running: RunningSubagent,
+    claim: { requested: string; renamed: boolean },
+  ) {
+    // Return immediately
+    const renameNote = claim.renamed
+      ? `The name "${claim.requested}" was already taken in this session, so this sub-agent ` +
+        `is named "${params.name}" — use that name with subagent_message. `
+      : "";
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text:
+            `Sub-agent "${params.name}" launched and is now running in the background. ` +
+            renameNote +
+            `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
+            `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
+            `Until then, move on to other work or tell the user you're waiting.`,
+        },
+      ],
+      details: {
+        id: running.id,
+        name: params.name,
+        ...(claim.renamed ? { requestedName: claim.requested } : {}),
+        task: params.task,
+        agent: params.agent,
+        sessionFile: running.sessionFile,
+        launchScriptFile: running.launchScriptFile,
+        status: "started",
+      },
+    };
+  }
+
+  function spawnQueuedResult(
+    params: Static<typeof SubagentParams>,
+    claim: { requested: string; renamed: boolean },
+    position: number,
+  ) {
+    const renameNote = claim.renamed
+      ? `The name "${claim.requested}" was already taken in this session, so this sub-agent ` +
+        `is named "${params.name}" — use that name once it has started. `
+      : "";
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text:
+            `Sub-agent "${params.name}" is queued (position ${position}): ` +
+            `${launchScheduler.max} subagents are already running, the limit for this session ` +
+            `(PI_SUBAGENT_MAX_CONCURRENT). It starts automatically when a running subagent finishes. ` +
+            renameNote +
+            `Do NOT generate or assume any results. ` +
+            `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
+            `Until then, move on to other work or tell the user you're waiting.`,
+        },
+      ],
+      details: {
+        name: params.name,
+        ...(claim.renamed ? { requestedName: claim.requested } : {}),
+        task: params.task,
+        agent: params.agent,
+        status: "queued",
+        position,
+        maxConcurrent: launchScheduler.max,
+      },
+    };
+  }
   // Capture the UI context for widget updates
   pi.on("session_start", (_event, ctx) => {
     latestCtx = ctx;
@@ -1892,6 +2076,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       agent.abortController?.abort();
     }
     runningSubagents.clear();
+    // Launches still waiting for a slot never start: this session is ending.
+    for (const job of launchScheduler.cancelAll()) reservedNames.delete(job.name);
   });
 
   // The spawning tools are always registered here. Whether a child process can
@@ -2026,103 +2212,47 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         params.name = claim.name;
         const reservedName = claim.name;
 
-        // Launch the subagent (creates pane, sends command). Release the name
-        // reservation once it registers in runningSubagents (or launch fails) —
-        // from then on uniqueRunningName tracks it via the running map.
-        let running;
-        try {
-          running = await launchSubagent(params, ctx);
-        } finally {
-          reservedNames.delete(reservedName);
+        // Take a slot now, or queue the launch when PI_SUBAGENT_MAX_CONCURRENT
+        // subagents are already running. The name stays reserved while queued,
+        // so later spawns can't take it. It is released once the subagent
+        // registers in runningSubagents (or the launch fails) — from then on
+        // uniqueRunningName tracks it via the running map.
+        const release = launchScheduler.tryAcquire();
+        if (release) {
+          let running: RunningSubagent;
+          try {
+            running = await startSpawn(params, ctx, parentArtifactDir, release);
+          } finally {
+            reservedNames.delete(reservedName);
+          }
+          return spawnLaunchedResult(params, running, claim);
         }
 
-        // Persist name → session so subagent_message({ name }) can resume this
-        // subagent after it finishes (and after a pi restart). Done at launch,
-        // not completion, so the handle exists even if the parent dies mid-run.
-        registerName(parentArtifactDir, running.name, {
-          sessionFile: running.sessionFile,
-          sessionId: getSessionId(running.sessionFile),
-        });
-
-        // Create a separate AbortController for the watcher
-        // (the tool's signal completes when we return)
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
-
-        // Start widget refresh and status supervision when the first agent launches
-        startWidgetRefresh();
-        startStatusRefresh(pi);
-
-        // Fire-and-forget: start watching in background
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            updateWidget(); // reflect removal from Map immediately
-
-            const presentation = resolveResultPresentation(result, running.name);
-
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: presentation,
-                display: true,
-                details: {
-                  name: running.name,
-                  task: running.task,
-                  agent: running.agent,
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: result.sessionFile,
-                  ...(result.sessionId ? { sessionId: result.sessionId } : {}),
-                  ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                  ...(result.paneLost ? { paneLost: true } : {}),
-                  ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
-                  ...(result.stats ? { stats: result.stats } : {}),
+        const position = launchScheduler.enqueue({
+          name: reservedName,
+          agent: params.agent,
+          kind: "spawn",
+          queuedAt: Date.now(),
+          start: async (slotRelease) => {
+            try {
+              await startSpawn(params, ctx, parentArtifactDir, slotRelease);
+            } catch (err: any) {
+              const message = err?.message ?? String(err);
+              pi.sendMessage(
+                {
+                  customType: "subagent_result",
+                  content: `Sub-agent "${reservedName}" could not start after waiting in the queue: ${message}`,
+                  display: true,
+                  details: { name: reservedName, task: params.task, agent: params.agent, error: message },
                 },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            updateWidget();
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Sub-agent "${running.name}" error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name: running.name, task: running.task, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          });
-
-        // Return immediately
-        const renameNote = claim.renamed
-          ? `The name "${claim.requested}" was already taken in this session, so this sub-agent ` +
-            `is named "${params.name}" — use that name with subagent_message. `
-          : "";
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                `Sub-agent "${params.name}" launched and is now running in the background. ` +
-                renameNote +
-                `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
-                `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
-                `Until then, move on to other work or tell the user you're waiting.`,
-            },
-          ],
-          details: {
-            id: running.id,
-            name: params.name,
-            ...(claim.renamed ? { requestedName: claim.requested } : {}),
-            task: params.task,
-            agent: params.agent,
-            sessionFile: running.sessionFile,
-            launchScriptFile: running.launchScriptFile,
-            status: "started",
+                { triggerTurn: true, deliverAs: "steer" },
+              );
+            } finally {
+              reservedNames.delete(reservedName);
+            }
           },
-        };
+        });
+        return spawnQueuedResult(params, claim, position);
       },
 
       renderCall(args, theme) {
@@ -2315,6 +2445,18 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
+        // ── A launch still waiting for a concurrency slot ──
+        // It has no process to steer and (for a spawn) no session yet. Resuming
+        // a queued resume a second time would run two processes on one session.
+        const queuedPosition = launchScheduler.positionOf(requestedName);
+        if (queuedPosition > 0) {
+          const err =
+            `Subagent "${requestedName}" is queued (position ${queuedPosition}) and has not started yet: ` +
+            `${launchScheduler.max} subagents are already running, the limit for this session. ` +
+            `Wait for its result before sending it a message.`;
+          return { content: [{ type: "text" as const, text: err }], details: { error: "queued", position: queuedPosition } };
+        }
+
         if (!isMuxAvailable()) {
           return muxUnavailableResult();
         }
@@ -2330,7 +2472,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const message = params.message;
         const name = requestedName; // identity preservation: the resumed run reclaims its name
         const { autoExit, interactive } = resolveResumeLaunchBehavior();
-        const startTime = Date.now();
+        let startTime = Date.now();
         const id = Math.random().toString(16).slice(2, 10);
 
         // Resolve the name to its session file via this session's registry.
@@ -2385,177 +2527,231 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
 
-        // Record entry count before resuming so we can extract new messages.
-        // Count lines cheaply (no per-line JSON.parse) so resuming a large
-        // transcript doesn't block the UI.
-        const entryCountBefore = countSessionEntryLines(sessionPath);
+        // Launch the resumed process. Holds a concurrency slot: released when
+        // the subagent finishes, or right away if the launch throws.
+        const startResume = async (release: ReleaseSlot) => {
+          startTime = Date.now(); // a queued resume starts its clock when it launches
+          let registered = false;
+          try {
+            // Record entry count before resuming so we can extract new messages.
+            // Count lines cheaply (no per-line JSON.parse) so resuming a large
+            // transcript doesn't block the UI.
+            const entryCountBefore = countSessionEntryLines(sessionPath);
 
-        const surface = createSubagentSurface(name);
-        await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+            const surface = createSubagentSurface(name);
+            await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
-        // Build pi resume command
-        const parts = ["pi", "--session", shellEscape(sessionPath)];
+            // Build pi resume command
+            const parts = ["pi", "--session", shellEscape(sessionPath)];
 
-        // Load subagent-done extension so the agent can self-terminate if needed
-        const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
-        parts.push("-e", shellEscape(subagentDonePath));
+            // Load subagent-done extension so the agent can self-terminate if needed
+            const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
+            parts.push("-e", shellEscape(subagentDonePath));
 
-        const sessionId = ctx.sessionManager.getSessionId();
-        const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
-        const activityFile = getSubagentActivityFile(artifactDir, id);
-        mkdirSync(dirname(activityFile), { recursive: true });
+            const sessionId = ctx.sessionManager.getSessionId();
+            const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
+            const activityFile = getSubagentActivityFile(artifactDir, id);
+            mkdirSync(dirname(activityFile), { recursive: true });
 
-        // Replay the model, identity, and default-deny tool/extension sandbox.
-        applySandboxToParts(parts, loadout, { artifactDir, name });
+            // Replay the model, identity, and default-deny tool/extension sandbox.
+            applySandboxToParts(parts, loadout, { artifactDir, name });
 
-        let resumeMsgFile: string | undefined;
-        if (params.message) {
-          const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-          resumeMsgFile = join(
-            artifactDir,
-            "subagent-resume",
-            `${name
-              .toLowerCase()
-              .replace(/[^a-z0-9\s-]/g, "")
-              .replace(/\s+/g, "-")
-              .replace(/-+/g, "-")
-              .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
-          );
-          mkdirSync(dirname(resumeMsgFile), { recursive: true });
-          writeFileSync(resumeMsgFile, message, "utf8");
-          parts.push(shellEscape(`@${resumeMsgFile}`));
-        }
+            let resumeMsgFile: string | undefined;
+            if (params.message) {
+              const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+              resumeMsgFile = join(
+                artifactDir,
+                "subagent-resume",
+                `${name
+                  .toLowerCase()
+                  .replace(/[^a-z0-9\s-]/g, "")
+                  .replace(/\s+/g, "-")
+                  .replace(/-+/g, "-")
+                  .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
+              );
+              mkdirSync(dirname(resumeMsgFile), { recursive: true });
+              writeFileSync(resumeMsgFile, message, "utf8");
+              parts.push(shellEscape(`@${resumeMsgFile}`));
+            }
 
-        // Build env prefix — replay the snapshot's config dir + spawn whitelist
-        // so the resumed process resolves the same agents/extensions and keeps
-        // the same nested-spawn restriction it originally ran with.
-        const resumeEnvParts: string[] = [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
-        const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
-        if (resumeAgentDir) {
-          resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);
-        }
-        if (loadout.spawnable && loadout.spawnable.length > 0) {
-          resumeEnvParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
-        }
-        if (loadout.agent) {
-          resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
-        }
-        resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-        if (autoExit) {
-          resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
-        }
-        const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
+            // Build env prefix — replay the snapshot's config dir + spawn whitelist
+            // so the resumed process resolves the same agents/extensions and keeps
+            // the same nested-spawn restriction it originally ran with.
+            const resumeEnvParts: string[] = [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
+            const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
+            if (resumeAgentDir) {
+              resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);
+            }
+            if (loadout.spawnable && loadout.spawnable.length > 0) {
+              resumeEnvParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
+            }
+            if (loadout.agent) {
+              resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
+            }
+            resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
+            resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
+            resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
+            resumeEnvParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+            resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
+            if (autoExit) {
+              resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
+            }
+            const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
 
-        // Resume in the subagent's original cwd so its tools (safe_bash, edits)
-        // operate where they did before.
-        const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
+            // Resume in the subagent's original cwd so its tools (safe_bash, edits)
+            // operate where they did before.
+            const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
 
-        // The session file is reused, so drop any exit-code file left by an
-        // earlier run before launching — otherwise it would read as an
-        // immediate completion.
-        const exitCodeFile = exitCodeFileFor(sessionPath);
-        rmSync(exitCodeFile, { force: true });
-        // Same for messages queued to an earlier run that never read them:
-        // they were already reported with that run's result.
-        clearSteerDir(sessionPath);
-        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${buildExitTrailer(exitCodeFile)}`;
-        const launchScriptFile = join(
-          artifactDir,
-          "subagent-scripts",
-          `${name
-            .toLowerCase()
-            .replace(/[^a-z0-9\s-]/g, "")
-            .replace(/\s+/g, "-")
-            .replace(/-+/g, "-")
-            .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
-        );
-        sendLongCommand(surface, command, {
-          scriptPath: launchScriptFile,
-          scriptPreamble: [
-            `# Subagent resume script for ${name}`,
-            `# Generated: ${new Date().toISOString()}`,
-            `# Session: ${sessionPath}`,
-            `# Surface: ${surface}`,
-            ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
-          ].join("\n"),
-        });
+            // The session file is reused, so drop any exit-code file left by an
+            // earlier run before launching — otherwise it would read as an
+            // immediate completion.
+            const exitCodeFile = exitCodeFileFor(sessionPath);
+            rmSync(exitCodeFile, { force: true });
+            // Same for messages queued to an earlier run that never read them:
+            // they were already reported with that run's result.
+            clearSteerDir(sessionPath);
+            const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${buildExitTrailer(exitCodeFile)}`;
+            const launchScriptFile = join(
+              artifactDir,
+              "subagent-scripts",
+              `${name
+                .toLowerCase()
+                .replace(/[^a-z0-9\s-]/g, "")
+                .replace(/\s+/g, "-")
+                .replace(/-+/g, "-")
+                .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
+            );
+            sendLongCommand(surface, command, {
+              scriptPath: launchScriptFile,
+              scriptPreamble: [
+                `# Subagent resume script for ${name}`,
+                `# Generated: ${new Date().toISOString()}`,
+                `# Session: ${sessionPath}`,
+                `# Surface: ${surface}`,
+                ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
+              ].join("\n"),
+            });
 
-        // Register as a running subagent for widget tracking
-        const running: RunningSubagent = {
-          id,
-          name,
-          task: message,
-          surface,
-          startTime,
-          sessionFile: sessionPath,
-          launchScriptFile,
-          activityFile,
-          exitCodeFile,
-          interactive,
-          statusState: createStatusState({
-            source: "pi",
-            startTimeMs: startTime,
-          }),
-        };
-        registerRunningSubagent(running);
-        startWidgetRefresh();
-        startStatusRefresh(pi);
-
-        // Fire-and-forget watcher
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
-
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            updateWidget();
-
-            const allEntries = getNewEntries(sessionPath, entryCountBefore);
-            const summary = findLastAssistantMessage(allEntries) ??
-              (result.errorMessage
-                ? `Subagent error: ${result.errorMessage}`
-                : result.exitCode !== 0
-                  ? `Resumed session exited with code ${result.exitCode}`
-                  : "Resumed session exited without new output");
-            const presentation = resolveResultPresentation(
-              { ...result, summary, sessionFile: sessionPath, sessionId: resumedSessionId },
+            // Register as a running subagent for widget tracking
+            const running: RunningSubagent = {
+              id,
               name,
-            );
+              task: message,
+              surface,
+              startTime,
+              sessionFile: sessionPath,
+              launchScriptFile,
+              activityFile,
+              exitCodeFile,
+              interactive,
+              statusState: createStatusState({
+                source: "pi",
+                startTimeMs: startTime,
+              }),
+            };
+            registerRunningSubagent(running);
+            registered = true;
+            startWidgetRefresh();
+            startStatusRefresh(pi);
 
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: presentation,
-                display: true,
-                details: {
+            // Fire-and-forget watcher
+            const watcherAbort = new AbortController();
+            running.abortController = watcherAbort;
+
+            watchSubagent(running, watcherAbort.signal)
+              .then((result) => {
+                updateWidget();
+
+                const allEntries = getNewEntries(sessionPath, entryCountBefore);
+                const summary = findLastAssistantMessage(allEntries) ??
+                  (result.errorMessage
+                    ? `Subagent error: ${result.errorMessage}`
+                    : result.exitCode !== 0
+                      ? `Resumed session exited with code ${result.exitCode}`
+                      : "Resumed session exited without new output");
+                const presentation = resolveResultPresentation(
+                  { ...result, summary, sessionFile: sessionPath, sessionId: resumedSessionId },
                   name,
-                  task: message,
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: sessionPath,
-                  sessionId: resumedSessionId,
-                  ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                  ...(result.paneLost ? { paneLost: true } : {}),
-                },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            updateWidget();
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Resume error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
+                );
+
+                pi.sendMessage(
+                  {
+                    customType: "subagent_result",
+                    content: presentation,
+                    display: true,
+                    details: {
+                      name,
+                      task: message,
+                      exitCode: result.exitCode,
+                      elapsed: result.elapsed,
+                      sessionFile: sessionPath,
+                      sessionId: resumedSessionId,
+                      ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+                      ...(result.paneLost ? { paneLost: true } : {}),
+                    },
+                  },
+                  { triggerTurn: true, deliverAs: "steer" },
+                );
+              })
+              .catch((err) => {
+                updateWidget();
+                pi.sendMessage(
+                  {
+                    customType: "subagent_result",
+                    content: `Resume error: ${err?.message ?? String(err)}`,
+                    display: true,
+                    details: { name, error: err?.message },
+                  },
+                  { triggerTurn: true, deliverAs: "steer" },
+                );
+              })
+              .finally(release);
+
+            return { launchScriptFile };
+          } catch (err) {
+            if (!registered) release();
+            throw err;
+          }
+        };
+
+        const release = launchScheduler.tryAcquire();
+        if (!release) {
+          const position = launchScheduler.enqueue({
+            name,
+            agent: loadout.agent ?? undefined,
+            kind: "resume",
+            queuedAt: Date.now(),
+            start: async (slotRelease) => {
+              try {
+                await startResume(slotRelease);
+              } catch (err: any) {
+                const msg = err?.message ?? String(err);
+                pi.sendMessage(
+                  {
+                    customType: "subagent_result",
+                    content: `Resume of "${name}" could not start after waiting in the queue: ${msg}`,
+                    display: true,
+                    details: { name, error: msg },
+                  },
+                  { triggerTurn: true, deliverAs: "steer" },
+                );
+              }
+            },
           });
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text:
+                  `Resume of "${name}" is queued (position ${position}): ${launchScheduler.max} subagents ` +
+                  `are already running, the limit for this session (PI_SUBAGENT_MAX_CONCURRENT). ` +
+                  `It starts automatically when a running subagent finishes, and its result arrives as a steer message.`,
+              },
+            ],
+            details: { name, sessionId: resumedSessionId, sessionFile: sessionPath, status: "queued", position },
+          };
+        }
+        const { launchScriptFile } = await startResume(release);
 
         return {
           content: [{ type: "text", text: `Session "${name}" resumed.` }],
