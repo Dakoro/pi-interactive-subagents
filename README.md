@@ -39,22 +39,37 @@ Bundled model defaults are unchanged (`openrouter/z-ai/glm-5.3`). Set `model` in
 
 ### Validation
 
-With Node 24 and dependencies installed:
+With Node 22.19+ and dependencies installed:
 
 ```bash
 npm ci
-npm test                  # Unit tests and simulated CLI contract tests
+npm test                  # Unit tests and simulated Herdr CLI contract tests
 # Inside a live Herdr pane; no model/provider calls:
 PI_SUBAGENT_MUX=herdr npm run test:herdr
 ```
 
-The live test creates and closes temporary panes. It checks script execution, a child-specific Herdr pane identity, exit detection, and a targeted nested split. Full Pi/model lifecycle testing (parallel tasks, questions, messaging, resume) still needs a real configured Pi session.
+The live test creates and closes temporary panes. It checks script execution, a child-specific Herdr pane identity, exit detection, a second subagent stacking under the first, and a targeted nested split.
 
-The adaptation was checked against the Herdr 0.9.5 documented CLI and release binary's offline schema. The development container refused to start its server (`Operation not permitted`), so live Herdr and end-to-end model validation have not been completed here.
+**Validated live on 24–25 November 2026** with Herdr 0.9.5 and Pi 1.5 under WSL2, with a GLM-5.3-Flash model, using a read-only test agent (`tools: read, ls, find, grep`). `npm test` and `npm run test:herdr` pass, and these scenarios behaved as documented:
+
+| Scenario | Result |
+|---|---|
+| Agent without `tools:` | Refused before any pane is created |
+| Agent whose file name differs from its `name:` | Spawned by `name:`; the file name is unknown |
+| Two parallel spawns with the same explicit name | Named `smoke` and `smoke-2`; messages reached the right session |
+| `subagent_message` to a finished subagent | Session resumed with its context |
+| Completion detection | From the exit-code file; a run whose sentinel line never showed in the pane hung before this file existed, and did not recur |
+| `subagent_message` to a running subagent | Delivered through the file channel, multi-line, nothing typed in the shell |
+| `ask_question` | Question surfaced in the parent; the reply sent with `subagent_message` was received; the subagent then exited |
+| Concurrency limit (`PI_SUBAGENT_MAX_CONCURRENT=2`) | Third spawn queued and started when a slot freed; a resume past the limit was queued too |
+| Long result (`PI_SUBAGENT_RESULT_INLINE_CHARS=300`) | Parent received an excerpt and the result file path, then read the file |
+| README summary task | Twice the subagent acted on the README's tool-call examples; with the data-not-instructions notice it summarized on the first try (one run) |
+
+Not yet validated live: Claude Code children (`cli: claude`) under Herdr, the pane-lost path, more than two stacked siblings, a worker spawning its own children, and the tmux backend after these changes (its unit tests pass).
 
 ## How it works
 
-`subagent()` returns immediately. The sub-agent runs in its own Herdr or tmux pane — a right split off the parent pi pane, so pane creation never steals keyboard focus. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
+`subagent()` returns immediately. The sub-agent runs in its own Herdr or tmux pane — a right split off the parent pi pane (in Herdr, later parallel sub-agents stack below it), so pane creation never steals keyboard focus. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
 
 ```
 ╭─ Subagents ──────────────────────────── 2 running ─╮
