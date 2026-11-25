@@ -3042,3 +3042,76 @@ describe("subagent concurrency cap (tool flow)", () => {
     assert.equal(scheduler.activeCount, 0);
   });
 });
+
+describe("subagent results kept out of the parent's context", () => {
+  it("presents a long result as an excerpt with the path of the full result", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const long = Array.from({ length: 200 }, (_, i) => `Finding ${i}: detail`).join("\n");
+    const presentation = testApi.resolveResultPresentation(
+      { exitCode: 0, elapsed: 5, summary: long, resultFile: "/art/subagent-results/scout-1.md" },
+      "scout",
+    );
+    assert.match(presentation, /^Sub-agent "scout" completed/);
+    assert.match(presentation, /Finding 0: detail/);
+    assert.doesNotMatch(presentation, /Finding 199: detail/);
+    assert.match(presentation, /Full result: \/art\/subagent-results\/scout-1\.md/);
+    assert.match(presentation, /Follow up with subagent_message/);
+
+    const short = testApi.resolveResultPresentation(
+      { exitCode: 0, elapsed: 5, summary: "All good.", resultFile: "/art/r.md" },
+      "scout",
+    );
+    assert.doesNotMatch(short, /truncated/);
+  });
+
+  it("the watcher writes the full final message to a file and returns its path", async () => {
+    const testApi = (subagentsModule as any).__test__;
+    const dir = createTestDir();
+    const saved = Object.fromEntries(
+      ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_BIN_PATH", "PI_SUBAGENT_MUX"].map((k) => [k, process.env[k]]),
+    );
+    try {
+      process.env.HERDR_ENV = "1";
+      process.env.HERDR_PANE_ID = "w1:p1";
+      process.env.HERDR_SOCKET_PATH = join(dir, "herdr.sock");
+      process.env.HERDR_BIN_PATH = "/bin/true";
+
+      const finalText = "Result line\n".repeat(400);
+      const sessionFile = join(dir, "child.jsonl");
+      writeFileSync(
+        sessionFile,
+        [SESSION_HEADER, USER_MSG, { ...ASSISTANT_MSG, message: { role: "assistant", content: [{ type: "text", text: finalText }] } }]
+          .map((e) => JSON.stringify(e))
+          .join("\n") + "\n",
+      );
+      const exitCodeFile = `${sessionFile}.exitcode`;
+      writeFileSync(exitCodeFile, "0\n"); // the child has already exited
+      const artifactDir = join(dir, "artifacts", "parent");
+      const running = {
+        id: "run12345",
+        name: "big-scout",
+        task: "",
+        surface: "herdr:w1:p2",
+        startTime: Date.now(),
+        sessionFile,
+        exitCodeFile,
+        artifactDir,
+        interactive: false,
+        statusState: createStatusState({ source: "pi", startTimeMs: Date.now() }),
+      };
+
+      const result = await testApi.watchSubagent(running, new AbortController().signal);
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.summary, finalText);
+      assert.ok(result.resultFile?.startsWith(join(artifactDir, "subagent-results", "big-scout-run12345-")));
+      assert.equal(readFileSync(result.resultFile, "utf8"), finalText, "the file holds the whole message");
+
+      const presentation = testApi.resolveResultPresentation(result, "big-scout");
+      assert.ok(presentation.length < 2600, `excerpt expected, got ${presentation.length} chars`);
+      assert.ok(presentation.includes(result.resultFile));
+    } finally {
+      for (const [k, v] of Object.entries(saved)) restoreEnvVar(k, v);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

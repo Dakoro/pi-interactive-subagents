@@ -65,6 +65,7 @@ import {
 } from "./activity.ts";
 import { clearSteerDir, takeSteerMessages, writeSteerMessage } from "./steer.ts";
 import { LaunchScheduler, type ReleaseSlot } from "./concurrency.ts";
+import { presentSummary, resultFilePath, writeResultFile } from "./results.ts";
 
 /** Absolute path to `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
 const SUBAGENTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -612,10 +613,12 @@ function resolveResultPresentation(
   result: Pick<
     SubagentResult,
     "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage" | "paneLost"
-    | "undeliveredMessages"
+    | "undeliveredMessages" | "resultFile"
   >,
   name: string,
 ): string {
+  // Long results stay on disk; the parent gets an excerpt and the file path.
+  const summary = presentSummary(result.summary, result.resultFile);
   // Name is the persistent handle: the same name steers a running subagent or
   // resumes a finished one, so follow-ups always reference it.
   const undelivered = result.undeliveredMessages ?? [];
@@ -633,7 +636,7 @@ function resolveResultPresentation(
     return (
       `Sub-agent "${name}" lost its pane after ${formatElapsed(result.elapsed)}.\n\n` +
       `Error: ${result.errorMessage ?? "pane unreadable"}\n\n` +
-      `Its outcome is unknown. Last assistant message in its session:\n\n${result.summary}${sessionRef}`
+      `Its outcome is unknown. Last assistant message in its session:\n\n${summary}${sessionRef}`
     );
   }
 
@@ -652,8 +655,8 @@ function resolveResultPresentation(
   }
 
   return result.exitCode !== 0
-    ? `Sub-agent "${name}" failed (exit code ${result.exitCode}).\n\n${result.summary}${sessionRef}`
-    : `Sub-agent "${name}" completed (${formatElapsed(result.elapsed)}).\n\n${result.summary}${sessionRef}`;
+    ? `Sub-agent "${name}" failed (exit code ${result.exitCode}).\n\n${summary}${sessionRef}`
+    : `Sub-agent "${name}" completed (${formatElapsed(result.elapsed)}).\n\n${summary}${sessionRef}`;
 }
 
 /**
@@ -676,6 +679,8 @@ interface SubagentResult {
   paneLost?: boolean;
   /** subagent_message texts the child never read because it exited first. */
   undeliveredMessages?: string[];
+  /** File holding the full final message (the parent gets an excerpt past the inline limit). */
+  resultFile?: string;
   /** Aggregate usage/model/tool stats parsed from the completed session file. */
   stats?: SessionStats;
 }
@@ -704,6 +709,8 @@ interface RunningSubagent {
   sentinelFile?: string;
   /** File the launch script writes the child's exit code to (primary completion signal). */
   exitCodeFile?: string;
+  /** The spawning session's artifact dir; the full result is written under it. */
+  artifactDir?: string;
   statusState: SubagentStatusState;
   /**
    * When true, status transitions (stalled/recovered) do not wake the parent
@@ -1346,6 +1353,8 @@ export const __test__ = {
   registerRunningSubagent,
   getSpawnRestrictionError,
   getResumeRestrictionError,
+  saveRunResult,
+  watchSubagent,
   reservedNames,
   steerSubagent,
   handleSubagentSteer,
@@ -1518,6 +1527,7 @@ async function launchSubagent(
       cli: "claude",
       sentinelFile,
       exitCodeFile,
+      artifactDir,
       interactive: effectiveInteractive,
       statusState: createStatusState({
         source: "claude",
@@ -1663,6 +1673,7 @@ async function launchSubagent(
     launchScriptFile,
     activityFile,
     exitCodeFile,
+    artifactDir,
     interactive: effectiveInteractive,
     statusState: createStatusState({
       source: "pi",
@@ -1752,6 +1763,12 @@ function closeSurfaceQuietly(surface: string): void {
   } catch {}
 }
 
+/** Write a run's full final message under its spawner's artifact dir. */
+function saveRunResult(running: RunningSubagent, summary: string): string | undefined {
+  if (!running.artifactDir) return undefined;
+  return writeResultFile(resultFilePath(running.artifactDir, running.name, running.id), summary) ?? undefined;
+}
+
 async function watchSubagent(
   running: RunningSubagent,
   signal: AbortSignal,
@@ -1817,8 +1834,10 @@ async function watchSubagent(
       closeSurfaceQuietly(surface);
       runningSubagents.delete(running.id);
 
+      const resultFile = saveRunResult(running, summary);
       return {
         name, task, summary, exitCode: result.exitCode, elapsed,
+        ...(resultFile ? { resultFile } : {}),
         ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
         ...(result.paneLost ? { paneLost: true } : {}),
         ...(sessionId ? { claudeSessionId: sessionId } : {}),
@@ -1847,6 +1866,8 @@ async function watchSubagent(
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
+    const resultFile = saveRunResult(running, summary);
+
     closeSurfaceQuietly(surface);
     runningSubagents.delete(running.id);
 
@@ -1854,6 +1875,7 @@ async function watchSubagent(
       name,
       task,
       summary,
+      ...(resultFile ? { resultFile } : {}),
       sessionFile,
       ...(subagentSessionId ? { sessionId: subagentSessionId } : {}),
       exitCode: result.exitCode,
@@ -1954,6 +1976,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               ...(result.paneLost ? { paneLost: true } : {}),
               ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
               ...(result.stats ? { stats: result.stats } : {}),
+              ...(result.resultFile ? { resultFile: result.resultFile } : {}),
             },
           },
           { triggerTurn: true, deliverAs: "steer" },
@@ -2643,6 +2666,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               launchScriptFile,
               activityFile,
               exitCodeFile,
+              artifactDir,
               interactive,
               statusState: createStatusState({
                 source: "pi",
@@ -2669,8 +2693,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                     : result.exitCode !== 0
                       ? `Resumed session exited with code ${result.exitCode}`
                       : "Resumed session exited without new output");
+                // The watcher saved the session's last message; store this run's
+                // own summary there instead.
+                const resultFile = result.resultFile
+                  ? writeResultFile(result.resultFile, summary) ?? undefined
+                  : undefined;
                 const presentation = resolveResultPresentation(
-                  { ...result, summary, sessionFile: sessionPath, sessionId: resumedSessionId },
+                  { ...result, summary, resultFile, sessionFile: sessionPath, sessionId: resumedSessionId },
                   name,
                 );
 
@@ -2686,6 +2715,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                       elapsed: result.elapsed,
                       sessionFile: sessionPath,
                       sessionId: resumedSessionId,
+                      ...(resultFile ? { resultFile } : {}),
                       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
                       ...(result.paneLost ? { paneLost: true } : {}),
                     },

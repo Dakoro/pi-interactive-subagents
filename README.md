@@ -31,7 +31,7 @@ The Herdr backend:
 - Reports child states as `working`, `idle`, and `blocked` (when `ask_question` awaits a reply), including when the child runs with `--no-extensions`. Reporting registers no additional tools.
 - Pins nested spawns to the same backend and explicitly preserves the working directory on launch and sandboxed resume.
 
-Completion is detected from files, not from the screen. Once the child exits, its launch script writes the exit code to `<session>.exitcode`, and the parent checks that file first. Reading `__SUBAGENT_DONE_<code>__` from the last pane lines is only a fallback for both backends, because a terminal emulator can drop or overwrite that line. If the pane can no longer be read 30 times in a row and no exit file appears, the subagent is reported as "pane lost (outcome unknown)" instead of being watched forever.
+Completion is detected from files, not from the screen. Once the child exits, its launch script writes the exit code to `<session>.exitcode`. The parent checks the exit files every second, which costs no process. Reading `__SUBAGENT_DONE_<code>__` from the last pane lines is only a fallback for both backends, because a terminal emulator can drop or overwrite that line: the pane is read once at start, then every 10 seconds, so watching N subagents no longer spawns N `herdr`/`tmux` processes per second. If the pane cannot be read 3 times in a row (about 30 seconds) and no exit file appears, the subagent is reported as "pane lost (outcome unknown)" instead of being watched forever.
 
 The parent widget and session registry remain responsible for result delivery and `subagent_message` resume. Herdr's `idle`/`done` display is not used as proof of task success. No Herdr-wide layout is applied beyond the subagent column, no worktree isolation is added, and automatic recovery after a Herdr server restart is outside this adaptation. For restricted children, use this extension's saved-loadout resume path rather than assuming a native Herdr resume restores their restrictions.
 
@@ -98,6 +98,10 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 | `name` | string | agent name | Display name for the pane and widget. Unique per session — a name already used by a running or finished subagent, explicit or defaulted, is auto-suffixed (`scout`, `scout-2`, …); the launch result gives the final name |
 | `model` | string | agent's model | Override the model for this spawn |
 | `cwd` | string | agent's `cwd` | Working directory (see [Role folders](#role-folders)) |
+
+### Results
+
+A sub-agent's final message is its result. The full message is written to `artifacts/<sessionId>/subagent-results/<name>-<run-id>-<time>.md` under the spawning session. Up to 2000 characters, the parent receives it whole. Past that, the parent receives the first part (cut at a paragraph break when possible) and the path of the full result, and reads the file when it needs the details. This keeps the orchestrator's context small when many sub-agents report back. Set `PI_SUBAGENT_RESULT_INLINE_CHARS` to change the limit (a positive integer; anything else means 2000). A resumed run writes its own result file.
 
 ### Concurrency limit
 

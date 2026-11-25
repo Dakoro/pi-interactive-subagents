@@ -167,12 +167,30 @@ else console.log('{}');
     const result = await pollForExit("herdr:w1:p9", new AbortController().signal, {
       interval: 5,
       exitCodeFile: exitCodeFileFor(join(dir, "gone.jsonl")),
+      screenReadIntervalMs: 0, // read on every tick to keep the test fast
       maxConsecutiveReadFailures: 3,
     });
     assert.equal(result.reason, "error");
     assert.equal(result.exitCode, 1);
     assert.equal(result.paneLost, true);
     assert.match(result.errorMessage ?? "", /Lost the subagent pane herdr:w1:p9: 3 consecutive reads failed/);
+  });
+
+  it("reads the pane once, then only every screenReadIntervalMs, while files are checked every tick", async () => {
+    process.env.HERDR_TEST_READ = "still working";
+    const file = exitCodeFileFor(join(dir, "spaced.jsonl"));
+    let ticks = 0;
+    const result = await pollForExit("herdr:w1:p2", new AbortController().signal, {
+      interval: 5,
+      exitCodeFile: file,
+      screenReadIntervalMs: 60_000,
+      onTick() {
+        if (++ticks === 20) writeFileSync(file, "0\n");
+      },
+    });
+    assert.deepEqual(result, { reason: "exitcode", exitCode: 0 });
+    const reads = calls().filter((c) => c[0] === "pane" && c[1] === "read").length;
+    assert.equal(reads, 1, `expected a single pane read over ${ticks} ticks, got ${reads}`);
   });
 
   it("prefers a file signal over giving up when the pane is already gone", async () => {

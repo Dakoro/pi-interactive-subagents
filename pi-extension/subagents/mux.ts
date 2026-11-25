@@ -312,8 +312,19 @@ function consumeExitCodeFile(exitCodeFile: string): number | null {
   }
 }
 
-/** Default number of consecutive failed pane reads before giving up. */
-export const DEFAULT_MAX_CONSECUTIVE_READ_FAILURES = 30;
+/**
+ * How often the pane is read as a completion fallback. The file signals
+ * (`.exit`, exit-code file, Claude sentinel) are checked on every tick and
+ * cost no process; a pane read spawns a `herdr`/`tmux` process, so with N
+ * subagents a 1 s read rate meant N process spawns per second.
+ */
+export const DEFAULT_SCREEN_READ_INTERVAL_MS = 10_000;
+
+/**
+ * Consecutive failed pane reads before giving up. With reads
+ * DEFAULT_SCREEN_READ_INTERVAL_MS apart, 3 failures ≈ 20–30 s.
+ */
+export const DEFAULT_MAX_CONSECUTIVE_READ_FAILURES = 3;
 
 export interface PollResult {
   /** How the subagent exited */
@@ -355,6 +366,9 @@ export const __pollForExitTest__ = { interpretExitSidecar, consumeExitCodeFile }
  *   3. Claude sentinel file (written by the plugin Stop hook);
  *   4. terminal sentinel read from the pane (fallback).
  *
+ * The file signals are checked every `interval`. The pane is read on the
+ * first tick, then at most every `screenReadIntervalMs` (default 10 s).
+ *
  * If the pane cannot be read `maxConsecutiveReadFailures` times in a row (it
  * was closed by hand, or the multiplexer lost it) and no file signal has
  * appeared, the poll ends with an error instead of waiting forever.
@@ -367,12 +381,15 @@ export async function pollForExit(
     sessionFile?: string;
     sentinelFile?: string;
     exitCodeFile?: string;
+    screenReadIntervalMs?: number;
     maxConsecutiveReadFailures?: number;
     onTick?: (elapsed: number) => void;
   },
 ): Promise<PollResult> {
   const start = Date.now();
   const maxReadFailures = options.maxConsecutiveReadFailures ?? DEFAULT_MAX_CONSECUTIVE_READ_FAILURES;
+  const screenReadIntervalMs = options.screenReadIntervalMs ?? DEFAULT_SCREEN_READ_INTERVAL_MS;
+  let lastScreenReadAt = Number.NEGATIVE_INFINITY;
   let consecutiveReadFailures = 0;
   let lastReadError = "";
 
@@ -408,42 +425,47 @@ export async function pollForExit(
       } catch {}
     }
 
-    // Slow path: read terminal screen for sentinel (crash detection)
-    try {
-      const screen = await readScreenAsync(surface, 5);
-      consecutiveReadFailures = 0;
-      const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
-      if (match) {
-        return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
-      }
-    } catch (err: any) {
-      consecutiveReadFailures++;
-      lastReadError = String(err?.stderr || err?.message || err).trim();
-      // Surface may have been destroyed — check if a file signal appeared in the meantime
-      if (options.sessionFile) {
-        try {
-          const exitFile = `${options.sessionFile}.exit`;
-          if (existsSync(exitFile)) {
-            const data = JSON.parse(readFileSync(exitFile, "utf-8"));
-            rmSync(exitFile, { force: true });
-            return interpretExitSidecar(data);
-          }
-        } catch {}
-      }
-      if (options.exitCodeFile) {
-        const code = consumeExitCodeFile(options.exitCodeFile);
-        if (code !== null) return { reason: "exitcode", exitCode: code };
-      }
-      if (consecutiveReadFailures >= maxReadFailures) {
-        return {
-          reason: "error",
-          exitCode: 1,
-          paneLost: true,
-          errorMessage:
-            `Lost the subagent pane ${surface}: ${consecutiveReadFailures} consecutive reads failed ` +
-            `and no exit signal was written. The pane was probably closed or the multiplexer ` +
-            `lost it.${lastReadError ? ` Last error: ${lastReadError.slice(0, 300)}` : ""}`,
-        };
+    // Fallback: read the terminal for the sentinel, at most every
+    // screenReadIntervalMs. Also how a vanished pane is noticed.
+    const dueForScreenRead = Date.now() - lastScreenReadAt >= screenReadIntervalMs;
+    if (dueForScreenRead) {
+      try {
+        lastScreenReadAt = Date.now();
+        const screen = await readScreenAsync(surface, 5);
+        consecutiveReadFailures = 0;
+        const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
+        if (match) {
+          return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
+        }
+      } catch (err: any) {
+        consecutiveReadFailures++;
+        lastReadError = String(err?.stderr || err?.message || err).trim();
+        // Surface may have been destroyed — check if a file signal appeared in the meantime
+        if (options.sessionFile) {
+          try {
+            const exitFile = `${options.sessionFile}.exit`;
+            if (existsSync(exitFile)) {
+              const data = JSON.parse(readFileSync(exitFile, "utf-8"));
+              rmSync(exitFile, { force: true });
+              return interpretExitSidecar(data);
+            }
+          } catch {}
+        }
+        if (options.exitCodeFile) {
+          const code = consumeExitCodeFile(options.exitCodeFile);
+          if (code !== null) return { reason: "exitcode", exitCode: code };
+        }
+        if (consecutiveReadFailures >= maxReadFailures) {
+          return {
+            reason: "error",
+            exitCode: 1,
+            paneLost: true,
+            errorMessage:
+              `Lost the subagent pane ${surface}: ${consecutiveReadFailures} consecutive reads failed ` +
+              `and no exit signal was written. The pane was probably closed or the multiplexer ` +
+              `lost it.${lastReadError ? ` Last error: ${lastReadError.slice(0, 300)}` : ""}`,
+          };
+        }
       }
     }
 
