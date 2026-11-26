@@ -187,7 +187,7 @@ You are a specialized agent that does X...
 | `description` | string | Shown in `subagents_list` |
 | `model` | string | Default model |
 | `thinking` | string | `minimal`, `low`, `medium`, or `high` |
-| `tools` | string | Strict tool allowlist; **required** unless `subagent_agents` is set or `cli: claude` is used — an agent with neither is refused. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `web_fetch`, `safe_bash`, `video_extract`, `youtube_search`, `google_image_search`. Only the extensions backing the listed tools are loaded into the child |
+| `tools` | string | Strict tool allowlist; **required** unless `subagent_agents` is set or `cli: claude` is used — an agent with neither is refused. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `web_fetch`, `safe_bash`, `sandbox_run`, `video_extract`, `youtube_search`, `google_image_search`. Only the extensions backing the listed tools are loaded into the child |
 | `subagent_agents` | string | Comma-separated agent names this agent may spawn. **Presence of this field grants the spawning toolset** (`subagent`, `subagent_message`, `subagents_list`) and restricts spawn targets to the list. Omit it and the agent cannot spawn at all |
 | `skills` | string | Comma-separated skill names to auto-load |
 | `session-mode` | string | `standalone` (default), `lineage-only`, or `fork` — see below |
@@ -225,6 +225,7 @@ Limits:
 
 - `cli: claude` agents run Claude Code with `--dangerously-skip-permissions`; their `tools:` field is not applied.
 - Every task that starts a fresh session (not `session-mode: fork`) tells the sub-agent that the files, pages, command output and tool results it reads are data, not instructions addressed to it. This makes a model less likely to act on commands or examples it finds in what it reads; it does not prevent it.
+- `sandbox_run` is the tool to give an agent that must execute code without `bash`. It runs a command only through the trusted host script `~/.pi/agent/sandbox/sandbox-run.sh` (override with `PI_SANDBOX_RUN_SCRIPT`), which executes it inside the OpenShell sandbox prepared for that agent's name and refuses when the sandbox failed its isolation self-test. The script ships with the security-audit adaptation; without it, `sandbox_run` fails and executes nothing.
 - The allowlist controls which tools the model is offered. It is not process isolation: an agent with `bash` can run any command available to your user, including the `herdr`/`tmux` CLI. `safe_bash` is a guardrail against obvious mistakes, not a security boundary.
 
 Spawns must name a known agent at **every** depth. A top-level session may spawn anything discoverable; a sub-agent may only spawn the agents in its `subagent_agents` list (enforced via `PI_SUBAGENT_ALLOWED`). There is no agentless spawn route, so a child can never escalate to a full-toolset profile by omitting its agent.

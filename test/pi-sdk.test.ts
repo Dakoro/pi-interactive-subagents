@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 
 describe("Pi 1.5 SDK extension loading", () => {
-  it("loads parent, child and restricted bash through the official loader", async () => {
+  it("loads parent, child, restricted bash and sandbox_run through the official loader", async () => {
     const root = mkdtempSync(join(tmpdir(), "pi-sdk-test-"));
     const project = join(root, "project");
     const agentDir = join(root, "agent");
@@ -17,6 +17,7 @@ describe("Pi 1.5 SDK extension loading", () => {
         ["pi-extension/subagents/index.ts", ["subagent", "subagent_message", "subagents_list"]],
         ["pi-extension/subagents/subagent-done.ts", ["ask_question"]],
         ["pi-extension/subagents/tools/safe-bash.ts", ["safe_bash"]],
+        ["pi-extension/subagents/tools/sandbox-run.ts", ["sandbox_run"]],
       ] as const;
       for (const [path, tools] of expected) {
         const result = await discoverAndLoadExtensions([resolve(path)], project, agentDir);
