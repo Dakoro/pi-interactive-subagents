@@ -196,6 +196,7 @@ You are a specialized agent that does X...
 | `interactive` | boolean | Whether stall/recovery transitions wake the parent (see below) |
 | `cwd` | string | Default working directory |
 | `disable-model-invocation` | boolean | Hide from `subagents_list`; still spawnable by explicit name |
+| `final-message` | string | `summary` (default) or `task`. With `task`, the child is told that its final message is exactly the result the task specifies (for example a JSON object), instead of a summary of its work |
 | `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi |
 
 ### session-mode

@@ -144,6 +144,12 @@ interface AgentDefaults {
   cli?: string;
   body?: string;
   disableModelInvocation?: boolean;
+  /**
+   * What the final assistant message is. `summary` (default): a summary of the
+   * work. `task`: exactly the result the task specifies (for example a JSON
+   * object), with no summary instruction added after the task.
+   */
+  finalMessage?: "summary" | "task";
 }
 
 type AgentSource = "package" | "global" | "project";
@@ -280,6 +286,10 @@ function parseSessionMode(value: string | undefined): SubagentSessionMode | unde
   return undefined;
 }
 
+function parseFinalMessage(value: string | undefined): "summary" | "task" | undefined {
+  return value === "summary" || value === "task" ? value : undefined;
+}
+
 function parseAgentDefinition(content: string, fallbackName: string): AgentDefinition | null {
   const match = content.match(/^---\n([\s\S]*?)\n---/);
   if (!match) return null;
@@ -310,6 +320,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     body: body || undefined,
     disableModelInvocation:
       getFrontmatterValue(frontmatter, "disable-model-invocation")?.toLowerCase() === "true",
+    finalMessage: parseFinalMessage(getFrontmatterValue(frontmatter, "final-message")),
   };
 }
 
@@ -676,21 +687,29 @@ export const DATA_NOT_INSTRUCTIONS_NOTICE =
  * Build the first user message of a subagent. A fork inherits the parent
  * conversation and gets the task as-is; a fresh session gets the role block
  * (unless the identity is in the system prompt), the mode hint, the task, the
- * data-not-instructions notice, and the final-summary instruction.
+ * data-not-instructions notice, and the final-message instruction: a summary
+ * by default, or, with `final-message: task`, the result the task specifies.
  */
+export const FINAL_MESSAGE_IS_TASK_RESULT =
+  "Your FINAL assistant message is your result: write it exactly in the form the task specifies, " +
+  "with nothing before or after it. Do not summarize your work, and do not add any introduction or closing remark.";
+
 function buildSubagentTaskMessage(opts: {
   task: string;
   identity: string | null;
   autoExit: boolean;
   inheritsConversationContext: boolean;
+  finalMessage?: "summary" | "task";
 }): string {
   if (opts.inheritsConversationContext) return opts.task;
   const modeHint = opts.autoExit
     ? "Complete your task autonomously. When you are finished, simply stop — your session ends automatically."
     : "Complete your task. The user can interact with you at any time, and the session ends when the user exits the pane.";
-  const summaryInstruction = opts.autoExit
-    ? "Your FINAL assistant message should summarize what you accomplished."
-    : "Your FINAL assistant message (before the user exits) should summarize what you accomplished.";
+  const summaryInstruction = opts.finalMessage === "task"
+    ? FINAL_MESSAGE_IS_TASK_RESULT
+    : opts.autoExit
+      ? "Your FINAL assistant message should summarize what you accomplished."
+      : "Your FINAL assistant message (before the user exits) should summarize what you accomplished.";
   const roleBlock = opts.identity ? `\n\n${opts.identity}` : "";
   return `${roleBlock}\n\n${modeHint}\n\n${opts.task}\n\n${DATA_NOT_INSTRUCTIONS_NOTICE}\n\n${summaryInstruction}`;
 }
@@ -1366,6 +1385,7 @@ function resolveResumeLaunchBehavior(): { autoExit: boolean; interactive: boolea
 }
 
 export const __test__ = {
+  parseAgentDefinition,
   launchScheduler,
   borderLine,
   getShellReadyDelayMs,
@@ -1495,6 +1515,7 @@ async function launchSubagent(
     identity: identity && !identityInSystemPrompt ? identity : null,
     autoExit: !!agentDefs?.autoExit,
     inheritsConversationContext,
+    finalMessage: agentDefs?.finalMessage,
   });
   // ── Claude Code CLI path ──
   if (agentDefs?.cli === "claude") {

@@ -3135,6 +3135,34 @@ describe("subagent task message", () => {
     assert.match(msg, /simply stop — your session ends automatically/);
   });
 
+  it("with final-message: task, asks for the task's result instead of a summary", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const msg = testApi.buildSubagentTaskMessage({
+      task: "Return exactly one JSON object.",
+      identity: null,
+      autoExit: true,
+      inheritsConversationContext: false,
+      finalMessage: "task",
+    });
+    const instruction = (subagentsModule as any).FINAL_MESSAGE_IS_TASK_RESULT;
+    assert.ok(msg.endsWith(instruction), msg);
+    assert.doesNotMatch(msg, /should summarize what you accomplished/);
+    assert.ok(msg.indexOf("Return exactly one JSON object.") < msg.indexOf(instruction));
+  });
+
+  it("parses final-message from agent frontmatter", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const def = testApi.parseAgentDefinition(
+      "---\nname: a\ntools: read\nfinal-message: task\n---\nbody\n",
+      "a",
+    );
+    assert.equal(def.finalMessage, "task");
+    const dflt = testApi.parseAgentDefinition("---\nname: b\ntools: read\n---\nbody\n", "b");
+    assert.equal(dflt.finalMessage, undefined);
+    const bad = testApi.parseAgentDefinition("---\nname: c\ntools: read\nfinal-message: json\n---\n", "c");
+    assert.equal(bad.finalMessage, undefined);
+  });
+
   it("leaves the role out when it is in the system prompt, and fork tasks untouched", () => {
     const testApi = (subagentsModule as any).__test__;
     const noRole = testApi.buildSubagentTaskMessage({
