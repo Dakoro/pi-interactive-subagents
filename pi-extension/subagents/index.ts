@@ -51,7 +51,6 @@ import {
   capStatusLines,
   classifyStatus,
   createStatusState,
-  forceStatusAfterInterrupt,
   formatStatusAggregate,
   formatTransitionLine,
   observeStatus,
@@ -1316,7 +1315,6 @@ function handleSubagentSteer(
     };
   }
 
-  running.statusState = forceStatusAfterInterrupt(running.statusState, now);
   updateWidget();
 
   return {

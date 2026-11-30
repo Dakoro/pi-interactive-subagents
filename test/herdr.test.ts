@@ -193,6 +193,20 @@ else console.log('{}');
     assert.equal(reads, 1, `expected a single pane read over ${ticks} ticks, got ${reads}`);
   });
 
+  it("polls the pane at options.interval when no file signal is configured", async () => {
+    process.env.HERDR_TEST_READ = "still working";
+    let ticks = 0;
+    const result = await pollForExit("herdr:w1:p2", new AbortController().signal, {
+      interval: 10,
+      onTick() {
+        if (++ticks === 2) process.env.HERDR_TEST_READ = "__SUBAGENT_DONE_0__";
+      },
+    });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
+    const reads = calls().filter((c) => c[0] === "pane" && c[1] === "read").length;
+    assert.ok(reads >= 2, `expected repeated pane reads without file signals, got ${reads}`);
+  });
+
   it("prefers a file signal over giving up when the pane is already gone", async () => {
     process.env.HERDR_TEST_FAIL = "read";
     const file = exitCodeFileFor(join(dir, "closed-after-exit.jsonl"));
