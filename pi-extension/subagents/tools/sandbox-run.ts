@@ -19,7 +19,7 @@ import { Type } from "typebox";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 export const DEFAULT_TIMEOUT_S = 120;
 export const MAX_TIMEOUT_S = 900;
@@ -61,7 +61,7 @@ export function runInSandbox(
     );
   }
   const script = sandboxScriptPath(env);
-  if (!existsSync(script)) {
+  if (!isAbsolute(script) || !existsSync(script)) {
     return Promise.reject(
       new Error(
         `sandbox_run is not configured: ${script} does not exist. ` +

@@ -51,6 +51,7 @@ describe("sandbox_run tool", () => {
     await assert.rejects(runInSandbox("true", 5, { PI_SUBAGENT_NAME: "Bad Name", PI_SANDBOX_RUN_SCRIPT: "/bin/true" }), /no valid sandbox identity/);
     await assert.rejects(runInSandbox("true", 5, { PI_SANDBOX_RUN_SCRIPT: "/bin/true" }), /no valid sandbox identity/);
     await assert.rejects(runInSandbox("true", 5, { PI_SUBAGENT_NAME: "r1-a", PI_SANDBOX_RUN_SCRIPT: "/nonexistent/run.sh" }), /not configured/);
+    await assert.rejects(runInSandbox("true", 5, { PI_SUBAGENT_NAME: "r1-a", PI_SANDBOX_RUN_SCRIPT: "./relative.sh" }), /not configured/);
   });
 
   it("is loaded into a child that lists it in tools", () => {

@@ -4,65 +4,63 @@
 
 set -euo pipefail
 
-# Read JSON input from stdin
-input=$(cat)
-
-# Guard: if stop_hook_active is true, we're in a loop — bail out
-stop_hook_active=$(echo "$input" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('stop_hook_active', False))" 2>/dev/null || echo "False")
-if [ "$stop_hook_active" = "True" ]; then
-  exit 0
-fi
-
 # Guard: only act for pi-spawned sessions
 if [ -z "${PI_CLAUDE_SENTINEL:-}" ]; then
   exit 0
 fi
 
-# Get transcript path
-transcript_path=$(echo "$input" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('transcript_path', ''))" 2>/dev/null || echo "")
-if [ -z "$transcript_path" ] || [ ! -f "$transcript_path" ]; then
-  exit 0
-fi
+python3 - "$PI_CLAUDE_SENTINEL" <<'PYEOF'
+import json
+import os
+import sys
 
-# Count real human messages in transcript (not tool results)
-# Claude's transcript format:
-#   Human message: {"type": "user", "message": {"role": "user", "content": "..."}}
-#   Tool result:   {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", ...}]}}
-# We only count entries where content is a string (real human input)
-user_msg_count=$(python3 - "$transcript_path" <<'EOF'
-import sys, json
+sentinel = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
 
-transcript_path = sys.argv[1]
+if data.get("stop_hook_active") is True:
+    sys.exit(0)
+
+transcript_path = data.get("transcript_path") or ""
+if not transcript_path or not os.path.isfile(transcript_path):
+    sys.exit(0)
+
+def atomic_write(path: str, content: str) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+try:
+    atomic_write(f"{sentinel}.transcript", f"{transcript_path}\n")
+except OSError:
+    pass
+
 count = 0
-with open(transcript_path, 'r') as f:
-    for line in f:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-            if entry.get('type') != 'user':
+try:
+    with open(transcript_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
                 continue
-            content = entry.get('message', {}).get('content', '')
-            # Real human messages have string content
-            # Tool results have array content with tool_result blocks
-            if isinstance(content, str):
-                count += 1
-        except (json.JSONDecodeError, AttributeError):
-            pass
-print(count)
-EOF
-)
+            try:
+                entry = json.loads(line)
+                if entry.get("type") == "user" and isinstance(entry.get("message", {}).get("content"), str):
+                    count += 1
+            except (json.JSONDecodeError, AttributeError):
+                pass
+except OSError:
+    sys.exit(0)
 
-# Always write transcript path so the watcher can copy the session file
-if [ -n "$transcript_path" ]; then
-  echo "$transcript_path" > "${PI_CLAUDE_SENTINEL}.transcript" 2>/dev/null || true
-fi
-
-# If exactly 1 user message (the initial prompt), this was autonomous — signal completion
-if [ "$user_msg_count" -eq 1 ]; then
-  # Write last_assistant_message to sentinel so the watcher gets a clean result
-  echo "$input" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('last_assistant_message', ''))" > "$PI_CLAUDE_SENTINEL" 2>/dev/null || touch "$PI_CLAUDE_SENTINEL"
-fi
+if count == 1:
+    msg = data.get("last_assistant_message")
+    text = msg if isinstance(msg, str) else ""
+    try:
+        atomic_write(sentinel, f"{text}\n" if text else "")
+    except OSError:
+        pass
+PYEOF
 
 exit 0

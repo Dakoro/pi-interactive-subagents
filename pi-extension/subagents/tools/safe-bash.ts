@@ -1,6 +1,7 @@
 /**
- * Safe bash extension for the worker subagent.
- * Wraps the built-in bash tool with dangerous command blocking.
+ * Guardrail bash extension. Blocks common accidental destructive commands via
+ * regex patterns. NOT a security sandbox — do not grant to agents that process
+ * untrusted external content (use `sandbox_run` for real isolation).
  *
  * Loaded into a child pi process via `--extension` when an agent's `tools`
  * frontmatter lists `safe_bash`. See CUSTOM_TOOL_EXTENSIONS in ../index.ts.

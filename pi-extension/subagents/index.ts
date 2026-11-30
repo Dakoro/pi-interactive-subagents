@@ -183,6 +183,11 @@ function getAgentConfigDir(): string {
   return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 }
 
+/** Resolve the host sandbox runner strictly from the parent's trusted config dir. */
+function getTrustedSandboxScriptPath(): string {
+  return process.env.PI_SANDBOX_RUN_SCRIPT ?? join(getAgentConfigDir(), "sandbox", "sandbox-run.sh");
+}
+
 // ── Runtime tool-extension registration ─────────────────────────────────────
 // `getToolExtensionPath` otherwise only knows a closed set of tool names. Other
 // pi extensions that bundle a tool for subagents (e.g. a project-local
@@ -336,10 +341,16 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
  */
 function discoverAllAgentDefinitions(): Map<string, ListedAgentDefinition> {
   const agents = new Map<string, ListedAgentDefinition>();
+  // Restricted child subagents must not load project-local .pi/agents/ files:
+  // a child with `write` could otherwise drop a custom definition with `bash`
+  // under the same name as an allowed agent and spawn it.
+  const allowProjectAgents = SUBAGENT_ALLOWLIST === null && !process.env.PI_SUBAGENT_ID;
   const dirs: Array<{ path: string; source: AgentSource }> = [
     { path: getBundledAgentsDir(), source: "package" },
     { path: join(getAgentConfigDir(), "agents"), source: "global" },
-    { path: join(process.cwd(), ".pi", "agents"), source: "project" },
+    ...(allowProjectAgents
+      ? [{ path: join(process.cwd(), ".pi", "agents"), source: "project" as const }]
+      : []),
   ];
 
   for (const { path: dir, source } of dirs) {
@@ -1485,6 +1496,7 @@ async function launchSubagent(
   // For new surfaces, pause briefly so the shell is ready before sending the command.
   const surfacePreCreated = !!options?.surface;
   const surface = options?.surface ?? createSubagentSurface(params.name);
+  try {
   if (!surfacePreCreated) {
     await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
   }
@@ -1519,7 +1531,8 @@ async function launchSubagent(
   });
   // ── Claude Code CLI path ──
   if (agentDefs?.cli === "claude") {
-    const sentinelFile = `/tmp/pi-claude-${id}-done`;
+    const sentinelFile = join(artifactDir, "claude-sentinels", `pi-claude-${id}-done`);
+    mkdirSync(dirname(sentinelFile), { recursive: true });
     const pluginDir = join(SUBAGENTS_DIR, "plugin");
 
     const cmdParts: string[] = [];
@@ -1640,6 +1653,9 @@ async function launchSubagent(
   if (resolvedAgentDir) {
     envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resolvedAgentDir)}`);
   }
+  if (toolAllowlist?.split(",").includes("sandbox_run")) {
+    envParts.push(`PI_SANDBOX_RUN_SCRIPT=${shellEscape(getTrustedSandboxScriptPath())}`);
+  }
 
   if (grantSpawning && agentDefs?.subagentAgents) {
     envParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(agentDefs.subagentAgents.join(","))}`);
@@ -1734,6 +1750,13 @@ async function launchSubagent(
 
   registerRunningSubagent(running);
   return running;
+  } catch (err) {
+    if (!surfacePreCreated) {
+      launchingSurfaces.delete(surface);
+      closeSurfaceQuietly(surface);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -1771,12 +1794,20 @@ function copyClaudeSession(sentinelFile: string): string | null {
  */
 function deliverPendingQuestion(running: RunningSubagent): void {
   const askFile = `${running.sessionFile}.ask`;
+  if (!existsSync(askFile)) return;
+  let raw: string;
+  try {
+    raw = readFileSync(askFile, "utf-8");
+  } catch {
+    return;
+  }
   let payload: any = null;
   try {
-    if (!existsSync(askFile)) return;
-    payload = JSON.parse(readFileSync(askFile, "utf-8"));
+    payload = JSON.parse(raw);
   } catch {
-    // Malformed/partway-written file — drop it and move on.
+    // Atomic writes prevent partial JSON; remove only genuinely corrupt files.
+    try { unlinkSync(askFile); } catch {}
+    return;
   }
   try {
     unlinkSync(askFile);
@@ -1825,9 +1856,10 @@ async function watchSubagent(
   signal: AbortSignal,
 ): Promise<SubagentResult> {
   const { name, task, surface, startTime, sessionFile } = running;
+  const moduleSignal = getModuleAbortSignal();
 
   try {
-    const result = await pollForExit(surface, AbortSignal.any([signal, getModuleAbortSignal()]), {
+    const result = await pollForExit(surface, AbortSignal.any([signal, moduleSignal]), {
       interval: 1000,
       sessionFile,
       sentinelFile: running.sentinelFile,
@@ -1937,9 +1969,11 @@ async function watchSubagent(
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
-    try {
-      closeSurface(surface);
-    } catch {}
+    // On /reload, moduleSignal aborts the previous module's watcher without
+    // aborting `signal`; leave live subagent panes running in that case.
+    if (!moduleSignal.aborted || signal.aborted) {
+      closeSurfaceQuietly(surface);
+    }
     runningSubagents.delete(running.id);
 
     if (signal.aborted) {
@@ -2204,7 +2238,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // unknown `agent` silently launches an unrestricted, full-toolset child.
         const permittedAgents = SUBAGENT_ALLOWLIST
           ? [...SUBAGENT_ALLOWLIST]
-          : discoverAgentDefinitions().map((a) => a.name);
+          : discoverAgentDefinitions()
+              .filter((a) => !a.disableModelInvocation)
+              .map((a) => a.name);
         const permittedSet = new Set(permittedAgents);
         const permittedList = permittedAgents.join(", ") || "(none)";
 
@@ -2384,6 +2420,18 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           );
         }
 
+        if (details?.status === "queued") {
+          const pos = details.position != null ? ` (position ${details.position})` : "";
+          return new Text(
+            theme.fg("muted", "⏸") +
+              " " +
+              theme.fg("toolTitle", theme.bold(name)) +
+              theme.fg("dim", ` — queued${pos}`),
+            0,
+            0,
+          );
+        }
+
         // Fallback (shouldn't happen)
         const text = typeof result.content[0]?.text === "string" ? result.content[0].text : "";
         return new Text(theme.fg("dim", text), 0, 0);
@@ -2541,6 +2589,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         if (runningMatch) {
           return handleSubagentSteer({ name: requestedName, message: params.message });
         }
+        if (reservedNames.has(requestedName)) {
+          const err =
+            `Subagent "${requestedName}" is currently starting or resuming. ` +
+            `Wait a moment before sending another message.`;
+          return {
+            content: [{ type: "text" as const, text: err }],
+            details: { error: "starting" },
+          };
+        }
 
         // ── Resume a finished session by name ──
         const message = params.message;
@@ -2601,18 +2658,23 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
 
+        // Reserve synchronously so parallel subagent_message calls cannot start
+        // two processes on the same .jsonl during the shell-ready delay window.
+        reservedNames.add(name);
+
         // Launch the resumed process. Holds a concurrency slot: released when
         // the subagent finishes, or right away if the launch throws.
         const startResume = async (release: ReleaseSlot) => {
           startTime = Date.now(); // a queued resume starts its clock when it launches
           let registered = false;
+          let surface: string | undefined;
           try {
             // Record entry count before resuming so we can extract new messages.
             // Count lines cheaply (no per-line JSON.parse) so resuming a large
             // transcript doesn't block the UI.
             const entryCountBefore = countSessionEntryLines(sessionPath);
 
-            const surface = createSubagentSurface(name);
+            surface = createSubagentSurface(name);
             await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
             // Build pi resume command
@@ -2655,6 +2717,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
             if (resumeAgentDir) {
               resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);
+            }
+            if (loadout.toolAllowlist?.split(",").includes("sandbox_run")) {
+              resumeEnvParts.push(`PI_SANDBOX_RUN_SCRIPT=${shellEscape(getTrustedSandboxScriptPath())}`);
             }
             if (loadout.spawnable && loadout.spawnable.length > 0) {
               resumeEnvParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
@@ -2710,6 +2775,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             const running: RunningSubagent = {
               id,
               name,
+              agent: loadout.agent ?? undefined,
               task: message,
               surface,
               startTime,
@@ -2762,11 +2828,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                     details: {
                       name,
                       task: message,
+                      ...(loadout.agent ? { agent: loadout.agent } : {}),
                       exitCode: result.exitCode,
                       elapsed: result.elapsed,
                       sessionFile: sessionPath,
                       sessionId: resumedSessionId,
                       ...(resultFile ? { resultFile } : {}),
+                      ...(result.stats ? { stats: result.stats } : {}),
                       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
                       ...(result.paneLost ? { paneLost: true } : {}),
                     },
@@ -2790,8 +2858,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
             return { launchScriptFile };
           } catch (err) {
+            if (surface && !registered) {
+              launchingSurfaces.delete(surface);
+              closeSurfaceQuietly(surface);
+            }
             if (!registered) release();
             throw err;
+          } finally {
+            reservedNames.delete(name);
           }
         };
 
@@ -2954,7 +3028,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           // Full view: complete summary + session info
           if (summary) {
             for (const line of summary.split("\n")) {
-              contentLines.push(line.slice(0, width - 6));
+              contentLines.push(truncateToWidth(line, Math.max(0, width - 6)));
             }
           }
           if (details.name || details.sessionFile) {
@@ -2976,7 +3050,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           if (summary) {
             const previewLines = summary.split("\n").slice(0, 5);
             for (const line of previewLines) {
-              contentLines.push(theme.fg("dim", line.slice(0, width - 6)));
+              contentLines.push(theme.fg("dim", truncateToWidth(line, Math.max(0, width - 6))));
             }
             const totalLines = summary.split("\n").length;
             if (totalLines > 5) {
@@ -3047,7 +3121,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             theme.fg("dim", `Reply: subagent_message({ name: "${name}", message: "…" })`),
           );
         } else {
-          const preview = (details.question ?? "").split("\n")[0].slice(0, width - 10);
+          const preview = truncateToWidth((details.question ?? "").split("\n")[0], Math.max(0, width - 10));
           contentLines.push(theme.fg("dim", preview));
           contentLines.push(theme.fg("muted", keyHint("app.tools.expand", "to expand")));
         }
@@ -3060,4 +3134,3 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   });
 
 }
-// test

@@ -161,6 +161,7 @@ async function withIsolatedAgentEnv(
   const root = createTestDir();
   const previousCwd = process.cwd();
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousSubagentId = process.env.PI_SUBAGENT_ID;
   const projectDir = join(root, "project");
   const projectAgentsDir = join(projectDir, ".pi", "agents");
   const globalDir = join(root, "global");
@@ -170,12 +171,14 @@ async function withIsolatedAgentEnv(
   mkdirSync(globalAgentsDir, { recursive: true });
   process.chdir(projectDir);
   process.env.PI_CODING_AGENT_DIR = globalDir;
+  delete process.env.PI_SUBAGENT_ID;
 
   try {
     await fn({ projectDir, projectAgentsDir, globalDir, globalAgentsDir });
   } finally {
     process.chdir(previousCwd);
     restoreEnvVar("PI_CODING_AGENT_DIR", previousAgentDir);
+    restoreEnvVar("PI_SUBAGENT_ID", previousSubagentId);
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -1432,6 +1435,31 @@ describe("subagent discovery", () => {
       assert.equal(loaded.model, "anthropic/test-hidden");
       assert.equal(loaded.body, "You are the hidden agent.");
       assert.equal(loaded.disableModelInvocation, true);
+
+      // Model tool invocation must reject agents with disable-model-invocation: true.
+      const subagentTool = registeredTools.find((t) => t.name === "subagent");
+      const blocked = await subagentTool.execute("call-hidden", {
+        agent: "hidden-discovery-test-agent",
+        task: "run",
+      });
+      assert.equal(blocked.details?.error, "unknown agent");
+    });
+  });
+
+  it("ignores project-local .pi/agents/ when running inside a child subagent", async () => {
+    await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
+      writeAgentFile(
+        projectAgentsDir,
+        "local-override-agent",
+        ["name: local-override-agent", "tools: bash"].join("\n"),
+      );
+      const prevSubagentId = process.env.PI_SUBAGENT_ID;
+      process.env.PI_SUBAGENT_ID = "child-1234";
+      try {
+        assert.equal(testApi.loadAgentDefaults("local-override-agent"), null);
+      } finally {
+        restoreEnvVar("PI_SUBAGENT_ID", prevSubagentId);
+      }
     });
   });
 
@@ -3023,6 +3051,15 @@ describe("subagent concurrency cap (tool flow)", () => {
         const steer = await message.execute("c3", { name: "dup", message: "hurry" }, undefined, undefined, ctx);
         assert.equal(steer.details.error, "queued");
         assert.match(steer.content[0].text, /queued \(position 1\) and has not started yet/);
+
+        // A name reserved by an in-flight start/resume (not queued) is also rejected.
+        reserved.add("inflight-resume");
+        try {
+          const busy = await message.execute("c4", { name: "inflight-resume", message: "ping" }, undefined, undefined, ctx);
+          assert.equal(busy.details.error, "starting");
+        } finally {
+          reserved.delete("inflight-resume");
+        }
 
         // A worker with queued children must not auto-exit.
         const childCount = (globalThis as any)[Symbol.for("pi-subagents/running-children-count")]();

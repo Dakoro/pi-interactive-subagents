@@ -15,7 +15,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { writeFileSync } from "node:fs";
+import { renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createSubagentActivityRecorder } from "./activity.ts";
 import { createHerdrStateReporter } from "./herdr-state.ts";
 import { hasPendingSteers, joinSteerMessages, takeSteerMessages } from "./steer.ts";
@@ -438,7 +438,15 @@ export default function (pi: ExtensionAPI) {
         agent: process.env.PI_SUBAGENT_AGENT ?? "",
         question: params.question,
       };
-      writeFileSync(`${sessionFile}.ask`, JSON.stringify(askData));
+      const askFile = `${sessionFile}.ask`;
+      const askTmp = `${askFile}.${process.pid}.tmp`;
+      try {
+        writeFileSync(askTmp, JSON.stringify(askData), "utf8");
+        renameSync(askTmp, askFile);
+      } catch (err) {
+        try { unlinkSync(askTmp); } catch {}
+        throw err;
+      }
 
       return {
         content: [

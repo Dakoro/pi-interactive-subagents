@@ -217,7 +217,7 @@ export function sendLongCommand(
   scriptParts.push(command);
 
   writeFileSync(scriptPath, scriptParts.join("\n") + "\n", {
-    mode: 0o755,
+    mode: 0o700,
   });
   sendCommand(surface, `bash ${shellEscape(scriptPath)}`);
   return scriptPath;
@@ -388,7 +388,8 @@ export async function pollForExit(
 ): Promise<PollResult> {
   const start = Date.now();
   const maxReadFailures = options.maxConsecutiveReadFailures ?? DEFAULT_MAX_CONSECUTIVE_READ_FAILURES;
-  const screenReadIntervalMs = options.screenReadIntervalMs ?? DEFAULT_SCREEN_READ_INTERVAL_MS;
+  const hasFileSignal = Boolean(options.sessionFile || options.exitCodeFile || options.sentinelFile);
+  const screenReadIntervalMs = options.screenReadIntervalMs ?? (hasFileSignal ? DEFAULT_SCREEN_READ_INTERVAL_MS : options.interval);
   let lastScreenReadAt = Number.NEGATIVE_INFINITY;
   let consecutiveReadFailures = 0;
   let lastReadError = "";

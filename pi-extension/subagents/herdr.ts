@@ -30,7 +30,10 @@ export function isHerdrAvailable(): boolean {
   } catch {
     available = false;
   }
-  binaryAvailability.set(bin, available);
+  // Cache only positive probes so a transient CLI timeout does not disable Herdr permanently.
+  if (available) {
+    binaryAvailability.set(bin, true);
+  }
   return available;
 }
 

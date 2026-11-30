@@ -217,6 +217,17 @@ else console.log('{}');
     assert.equal(isHerdrAvailable(), false);
   });
 
+  it("does not permanently cache a failed herdr binary probe", () => {
+    resetHerdrAvailabilityCache();
+    const missing = join(dir, "transient-herdr");
+    process.env.HERDR_BIN_PATH = missing;
+    assert.equal(isHerdrAvailable(), false);
+    // Binary becomes available later: next probe succeeds without cache reset.
+    writeFileSync(missing, "#!/bin/sh\necho 'herdr 0.9.5'\n", { mode: 0o755 });
+    assert.equal(isHerdrAvailable(), true);
+    rmSync(missing, { force: true });
+  });
+
   const paneList = (panes: Array<[string, number]>) =>
     JSON.stringify({ result: { panes: panes.map(([pane_id, rows]) => ({ pane_id, scroll: { viewport_rows: rows } })) } });
 
