@@ -2,10 +2,10 @@
  * Integration test harness for pi-interactive-subagents.
  *
  * Provides utilities to:
- * - Detect whether tmux is available
+ * - Detect available multiplexer backends (Herdr or tmux)
  * - Create isolated test environments with test agent definitions
- * - Start real pi sessions in tmux panes
- * - Poll for file creation and screen output
+ * - Start real pi sessions in multiplexer panes
+ * - Poll for file creation, session artifacts, and screen output
  * - Clean up panes and temp files after tests
  */
 import { execFileSync } from "node:child_process";
@@ -14,6 +14,7 @@ import {
   mkdirSync,
   cpSync,
   readdirSync,
+  realpathSync,
   rmSync,
   existsSync,
   readFileSync,
@@ -21,7 +22,7 @@ import {
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import {
   isTmuxAvailable,
   getMuxBackend,
@@ -33,9 +34,10 @@ import {
   readScreenAsync,
   closeSurface,
   shellEscape,
-} from "../../pi-extension/subagents/tmux.ts";
+} from "../../pi-extension/subagents/mux.ts";
+import { loadoutSidecarPath } from "../../pi-extension/subagents/session.ts";
 
-// Re-export tmux primitives for tests
+// Re-export surface primitives for tests
 export {
   createSurface,
   createSurfaceSplit,
@@ -68,8 +70,8 @@ const EXTENSION_SOURCE = join(PROJECT_ROOT, "pi-extension", "subagents", "index.
 
 // ── Configuration ──
 
-/** Model used for integration tests. Override with PI_TEST_MODEL env var. */
-export const TEST_MODEL = process.env.PI_TEST_MODEL ?? "anthropic/claude-haiku-4-5";
+/** Optional model override for integration tests. Defaults to pi's configured model when unset. */
+export const TEST_MODEL = process.env.PI_TEST_MODEL?.trim() || undefined;
 
 /** Per-test timeout in ms. Override with PI_TEST_TIMEOUT env var. */
 export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "120000");
@@ -77,11 +79,19 @@ export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "120000");
 // ── Backend detection ──
 
 /**
- * Detect whether tmux is available in the current environment.
+ * Detect whether tmux is active (used by tmux-surface.test.ts).
  * Returns ["tmux"] or [].
  */
 export function getAvailableBackends(): string[] {
   return isTmuxAvailable() && getMuxBackend() === "tmux" ? ["tmux"] : [];
+}
+
+/**
+ * Return the active multiplexer backend ("herdr" | "tmux"), or null if none.
+ * Used by backend-agnostic lifecycle integration tests.
+ */
+export function getActiveMuxBackend(): "herdr" | "tmux" | null {
+  return getMuxBackend();
 }
 
 export function focusSurface(surface: string): void {
@@ -194,6 +204,39 @@ export function untrackSurface(env: TestEnv, surface: string): void {
   env.surfaces = env.surfaces.filter((s) => s !== surface);
 }
 
+/** Close a tracked surface immediately (best-effort) and remove it from tracking. */
+export function closeTrackedSurface(env: TestEnv, surface: string): void {
+  try {
+    closeSurface(surface);
+  } catch {}
+  untrackSurface(env, surface);
+}
+
+/**
+ * Resolve the pi session directory for a given test working directory.
+ * Mirrors getDefaultSessionDirFor() in pi-extension/subagents/index.ts.
+ */
+export function getSessionDirForTestDir(testDir: string): string {
+  const resolvedCwd = existsSync(testDir) ? realpathSync(testDir) : testDir;
+  const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+  const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+  return join(agentDir, "sessions", safePath);
+}
+
+/**
+ * List subagent session .jsonl files created under testDir's session directory.
+ * Identified by the presence of their .loadout.json sidecar (parent sessions have none).
+ */
+export function listSubagentSessionFiles(testDir: string): string[] {
+  const sessionDir = getSessionDirForTestDir(testDir);
+  if (!existsSync(sessionDir)) return [];
+  return readdirSync(sessionDir)
+    .filter((file) => file.endsWith(".jsonl"))
+    .map((file) => join(sessionDir, file))
+    .filter((file) => existsSync(loadoutSidecarPath(file)))
+    .sort();
+}
+
 // ── Pi session management ──
 
 /**
@@ -221,7 +264,7 @@ export function startPi(
     `pi`,
     `-ne`,
     `-e ${shellEscape(EXTENSION_SOURCE)}`,
-    `--model ${shellEscape(model)}`,
+    model ? `--model ${shellEscape(model)}` : "",
     extra,
     shellEscape(task),
   ]
@@ -229,7 +272,7 @@ export function startPi(
     .join(" ");
 
   sendLongCommand(surface, `${cmd}; echo '__TEST_DONE_'$?'__'`, {
-    scriptPath: join(testDir, `test-launch-${Date.now()}.sh`),
+    scriptPath: join(testDir, `test-launch-${uniqueId()}.sh`),
   });
 }
 
