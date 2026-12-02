@@ -65,6 +65,17 @@ import {
 import { clearSteerDir, takeSteerMessages, writeSteerMessage } from "./steer.ts";
 import { LaunchScheduler, type ReleaseSlot } from "./concurrency.ts";
 import { presentSummary, resultFilePath, writeResultFile } from "./results.ts";
+import {
+  createSubagentWorktree,
+  ensureSubagentWorktree,
+  findRepo,
+  formatWorktreeReport,
+  resolveWorktreeSetupScript,
+  summarizeSubagentWorktree,
+  worktreeCwd,
+  worktreeTaskNote,
+  type WorktreeInfo,
+} from "./worktree.ts";
 
 /** Absolute path to `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
 const SUBAGENTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -119,6 +130,15 @@ const SubagentParams = Type.Object({
         "Working directory for the sub-agent. The agent starts in this folder and picks up its local .pi/ config, CLAUDE.md, skills, and extensions. Use for role-specific subfolders.",
     }),
   ),
+  worktree: Type.Optional(
+    Type.Boolean({
+      description:
+        "Run the sub-agent in its own git worktree, on a new branch created from the current HEAD, so parallel " +
+        "sub-agents that change files cannot collide and their changes stay out of your checkout until you merge " +
+        "the branch. Overrides the agent's `worktree` default. Requires `cwd` (or the current directory) to be in " +
+        "a git checkout. The result reports the branch, its commits and diff stat.",
+    }),
+  ),
 });
 
 type SubagentSessionMode = "standalone" | "lineage-only" | "fork";
@@ -149,6 +169,8 @@ interface AgentDefaults {
    * object), with no summary instruction added after the task.
    */
   finalMessage?: "summary" | "task";
+  /** Default for the `worktree` spawn parameter. */
+  worktree?: boolean;
 }
 
 type AgentSource = "package" | "global" | "project";
@@ -325,6 +347,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     disableModelInvocation:
       getFrontmatterValue(frontmatter, "disable-model-invocation")?.toLowerCase() === "true",
     finalMessage: parseFinalMessage(getFrontmatterValue(frontmatter, "final-message")),
+    worktree: parseOptionalBoolean(getFrontmatterValue(frontmatter, "worktree")),
   };
 }
 
@@ -390,6 +413,52 @@ function resolveSubagentPaths(
   const effectiveAgentDir =
     localAgentDir && existsSync(localAgentDir) ? localAgentDir : getAgentConfigDir();
   return { effectiveCwd, localAgentDir, effectiveAgentDir };
+}
+
+/** Whether a spawn runs in its own git worktree: the parameter wins over the agent's default. */
+function resolveWorktreeSetting(
+  params: Static<typeof SubagentParams>,
+  agentDefs: AgentDefaults | null,
+): boolean {
+  return params.worktree ?? agentDefs?.worktree ?? false;
+}
+
+/**
+ * Why a `worktree` spawn cannot run, or null when it can: the target directory
+ * must be in a git checkout, and PI_SUBAGENT_WORKTREE_SETUP, when set, must
+ * exist. Checked before queueing, so the model hears it right away.
+ */
+function getWorktreeSpawnError(baseCwd: string): string | null {
+  if (!findRepo(baseCwd)) {
+    return `Cannot use worktree: ${baseCwd} is not inside a git checkout. Spawn without worktree, or set cwd to a git checkout.`;
+  }
+  try {
+    resolveWorktreeSetupScript();
+  } catch (err: any) {
+    return `Cannot use worktree: ${err?.message ?? String(err)}`;
+  }
+  return null;
+}
+
+/** Shell prefix that runs the worktree setup script in the worktree root, or "". */
+function worktreeSetupPrefix(worktree: WorktreeInfo, setupScript: string | null): string {
+  if (!setupScript) return "";
+  return `(cd ${shellEscape(worktree.path)} && ${shellEscape(setupScript)} ${shellEscape(worktree.repoRoot)}) && `;
+}
+
+/** Inspect a finished subagent's worktree for its result (removed when it has no change). */
+function worktreeOutcome(running: RunningSubagent): Pick<SubagentResult, "worktreeReport" | "worktree"> {
+  if (!running.worktree) return {};
+  const summary = summarizeSubagentWorktree(running.worktree, { removeIfClean: true });
+  return {
+    worktreeReport: formatWorktreeReport(running.worktree, summary),
+    worktree: {
+      ...running.worktree,
+      commits: summary.commits,
+      uncommitted: summary.uncommitted,
+      removed: summary.removed,
+    },
+  };
 }
 
 function getDefaultSessionDirFor(cwd: string, agentDir: string): string {
@@ -635,7 +704,7 @@ function resolveResultPresentation(
   result: Pick<
     SubagentResult,
     "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage" | "paneLost"
-    | "undeliveredMessages" | "resultFile"
+    | "undeliveredMessages" | "resultFile" | "worktreeReport"
   >,
   name: string,
 ): string {
@@ -650,7 +719,9 @@ function resolveResultPresentation(
       undelivered.map((m) => `- ${m.length > 300 ? `${m.slice(0, 300)}…` : m}`).join("\n") +
       `\nResend with subagent_message({ name: "${name}", message }) to resume it with them.`
     : "";
-  const sessionRef = `${undeliveredNote}\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
+  const worktreeNote = result.worktreeReport ? `\n\n${result.worktreeReport}` : "";
+  const sessionRef =
+    `${worktreeNote}${undeliveredNote}\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
 
   if (result.paneLost) {
     // The watcher could no longer read the pane and no exit signal arrived.
@@ -748,6 +819,9 @@ interface SubagentResult {
   resultFile?: string;
   /** Aggregate usage/model/tool stats parsed from the completed session file. */
   stats?: SessionStats;
+  /** Branch, commits and diff stat of the subagent's worktree, when it had one. */
+  worktreeReport?: string;
+  worktree?: WorktreeInfo & { commits: number; uncommitted: number; removed: boolean };
 }
 
 /**
@@ -784,6 +858,10 @@ interface RunningSubagent {
    * subagent's pane (e.g. planner).
    */
   interactive: boolean;
+  /** Git worktree the subagent works in, when spawned with `worktree`. */
+  worktree?: WorktreeInfo;
+  /** Uncommitted changes in the caller's checkout when the worktree was created (not in the worktree). */
+  worktreeCallerUncommitted?: number;
 }
 
 /** All currently running subagents, keyed by id. */
@@ -1426,6 +1504,9 @@ export const __test__ = {
   handleSubagentSteer,
   resolveResultPresentation,
   resolveResumeLaunchBehavior,
+  resolveWorktreeSetting,
+  getWorktreeSpawnError,
+  worktreeSetupPrefix,
   runningSubagents,
   formatElapsed,
   formatTokens,
@@ -1475,8 +1556,24 @@ async function launchSubagent(
   const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
 
   const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs);
-  const targetCwdForSession = effectiveCwd ?? ctx.cwd;
-  const sessionDir = getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
+  const baseCwd = effectiveCwd ?? ctx.cwd;
+  // Sessions stay grouped under the caller's directory, even for a worktree.
+  const sessionDir = getDefaultSessionDirFor(baseCwd, effectiveAgentDir);
+
+  // A worktree spawn works in its own checkout, on a new branch from HEAD.
+  // Created before the pane, so a git failure leaves no pane behind.
+  let worktree: WorktreeInfo | undefined;
+  let worktreeSetup: string | null = null;
+  let worktreeCallerUncommitted = 0;
+  if (resolveWorktreeSetting(params, agentDefs)) {
+    worktreeSetup = resolveWorktreeSetupScript();
+    const { callerUncommitted, ...info } = createSubagentWorktree({ cwd: baseCwd, name: params.name, id });
+    worktree = info;
+    worktreeCallerUncommitted = callerUncommitted;
+  }
+  const targetCwdForSession = worktree ? worktreeCwd(worktree) : baseCwd;
+  const setupPrefix = worktree ? worktreeSetupPrefix(worktree, worktreeSetup) : "";
+  const taskForChild = worktree ? `${params.task}\n\n${worktreeTaskNote(worktree)}` : params.task;
 
   // Generate a deterministic session file path for this subagent.
   // This eliminates race conditions when multiple agents launch simultaneously —
@@ -1493,7 +1590,14 @@ async function launchSubagent(
   // Use pre-created surface (parallel mode) or create a new one.
   // For new surfaces, pause briefly so the shell is ready before sending the command.
   const surfacePreCreated = !!options?.surface;
-  const surface = options?.surface ?? createSubagentSurface(params.name);
+  let surface: string;
+  try {
+    surface = options?.surface ?? createSubagentSurface(params.name);
+  } catch (err) {
+    // No pane, no subagent: drop the worktree created for it.
+    if (worktree) summarizeSubagentWorktree(worktree, { removeIfClean: true });
+    throw err;
+  }
   try {
   if (!surfacePreCreated) {
     await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
@@ -1521,7 +1625,7 @@ async function launchSubagent(
   const systemPromptMode = agentDefs?.systemPromptMode;
   const identityInSystemPrompt = systemPromptMode && identity;
   const fullTask = buildSubagentTaskMessage({
-    task: params.task,
+    task: taskForChild,
     identity: identity && !identityInSystemPrompt ? identity : null,
     autoExit: !!agentDefs?.autoExit,
     inheritsConversationContext,
@@ -1553,9 +1657,10 @@ async function launchSubagent(
 
     // Always pass the task as the prompt — even for resumed sessions,
     // the caller's task is the follow-up instruction.
-    cmdParts.push(shellEscape(params.task));
+    cmdParts.push(shellEscape(taskForChild));
 
-    const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
+    const claudeCwd = worktree ? targetCwdForSession : effectiveCwd;
+    const cdPrefix = `${setupPrefix}${claudeCwd ? `cd ${shellEscape(claudeCwd)} && ` : ""}`;
     const exitCodeFile = exitCodeFileFor(sentinelFile);
     rmSync(exitCodeFile, { force: true });
     const command = `${cdPrefix}${cmdParts.join(" ")}${buildExitTrailer(exitCodeFile)}`;
@@ -1595,6 +1700,7 @@ async function launchSubagent(
         source: "claude",
         startTimeMs: startTime,
       }),
+      ...(worktree ? { worktree, worktreeCallerUncommitted } : {}),
     };
 
     registerRunningSubagent(running);
@@ -1638,6 +1744,7 @@ async function launchSubagent(
     autoExit: agentDefs?.autoExit ?? false,
     cwd: targetCwdForSession,
     agentDir: resolvedAgentDir,
+    worktree: worktree ?? null,
   };
   writeSubagentLoadout(subagentSessionFile, loadout);
 
@@ -1703,7 +1810,7 @@ async function launchSubagent(
 
   // Resolve cwd — param overrides agent default, supports absolute and relative paths.
   // This was already computed above so session placement, PI_CODING_AGENT_DIR, and cd agree.
-  const cdPrefix = `cd ${shellEscape(targetCwdForSession)} && `;
+  const cdPrefix = `${setupPrefix}cd ${shellEscape(targetCwdForSession)} && `;
 
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
   const exitCodeFile = exitCodeFileFor(subagentSessionFile);
@@ -1744,6 +1851,7 @@ async function launchSubagent(
       source: "pi",
       startTimeMs: startTime,
     }),
+    ...(worktree ? { worktree, worktreeCallerUncommitted } : {}),
   };
 
   registerRunningSubagent(running);
@@ -1753,6 +1861,8 @@ async function launchSubagent(
       launchingSurfaces.delete(surface);
       closeSurfaceQuietly(surface);
     }
+    // The launch failed: drop the worktree if nothing was written in it.
+    if (worktree) summarizeSubagentWorktree(worktree, { removeIfClean: true });
     throw err;
   }
 }
@@ -1918,6 +2028,7 @@ async function watchSubagent(
       const resultFile = saveRunResult(running, summary);
       return {
         name, task, summary, exitCode: result.exitCode, elapsed,
+        ...worktreeOutcome(running),
         ...(resultFile ? { resultFile } : {}),
         ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
         ...(result.paneLost ? { paneLost: true } : {}),
@@ -1965,6 +2076,7 @@ async function watchSubagent(
       ...(result.paneLost ? { paneLost: true } : {}),
       ...(undeliveredMessages.length ? { undeliveredMessages } : {}),
       ...(stats ? { stats } : {}),
+      ...worktreeOutcome(running),
     };
   } catch (err: any) {
     // On /reload, moduleSignal aborts the previous module's watcher without
@@ -2060,6 +2172,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
               ...(result.stats ? { stats: result.stats } : {}),
               ...(result.resultFile ? { resultFile: result.resultFile } : {}),
+              ...(result.worktree ? { worktree: result.worktree } : {}),
             },
           },
           { triggerTurn: true, deliverAs: "steer" },
@@ -2092,6 +2205,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       ? `The name "${claim.requested}" was already taken in this session, so this sub-agent ` +
         `is named "${params.name}" — use that name with subagent_message. `
       : "";
+    const wt = running.worktree;
+    const worktreeNote = wt
+      ? `It works in the git worktree ${wt.path}, on branch ${wt.branch} (from ${wt.baseRef.slice(0, 12)}); ` +
+        `its result will report the branch's commits and diff stat. ` +
+        (running.worktreeCallerUncommitted
+          ? `Your checkout has ${running.worktreeCallerUncommitted} uncommitted change(s): the worktree starts ` +
+            `from HEAD and does not have them. `
+          : "")
+      : "";
     return {
       content: [
         {
@@ -2099,6 +2221,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           text:
             `Sub-agent "${params.name}" launched and is now running in the background. ` +
             renameNote +
+            worktreeNote +
             `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
             `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
             `Until then, move on to other work or tell the user you're waiting.`,
@@ -2112,6 +2235,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         agent: params.agent,
         sessionFile: running.sessionFile,
         launchScriptFile: running.launchScriptFile,
+        ...(running.worktree ? { worktree: running.worktree } : {}),
         status: "started",
       },
     };
@@ -2283,6 +2407,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               agent: params.agent,
             },
           };
+        }
+
+        if (resolveWorktreeSetting(params, requestedDefs)) {
+          const { effectiveCwd } = resolveSubagentPaths(params, requestedDefs);
+          const worktreeError = getWorktreeSpawnError(effectiveCwd ?? ctx.cwd);
+          if (worktreeError) {
+            return {
+              content: [{ type: "text", text: worktreeError }],
+              details: { error: "worktree unavailable", agent: params.agent },
+            };
+          }
         }
 
         // Validate prerequisites (need mux + a session file to derive the
@@ -2672,6 +2807,27 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             // transcript doesn't block the UI.
             const entryCountBefore = countSessionEntryLines(sessionPath);
 
+            // A worktree subagent resumes in its worktree. One removed since
+            // (by hand, or because it had no change) is recreated first.
+            let resumeWorktree: WorktreeInfo | undefined;
+            let resumeSetupPrefix = "";
+            let worktreeNotice = "";
+            if (loadout.worktree) {
+              const ensured = ensureSubagentWorktree(loadout.worktree);
+              resumeWorktree = ensured.info;
+              if (ensured.status !== "present") {
+                loadout.worktree = ensured.info;
+                loadout.cwd = worktreeCwd(ensured.info);
+                writeSubagentLoadout(sessionPath, loadout);
+                resumeSetupPrefix = worktreeSetupPrefix(ensured.info, resolveWorktreeSetupScript());
+                worktreeNotice = ensured.status === "restored"
+                  ? `(Your worktree ${ensured.info.path} had been removed; it was recreated on your branch ${ensured.info.branch}.)`
+                  : `(Your worktree had been removed with its branch; it was recreated at ${ensured.info.path} ` +
+                    `on a new branch ${ensured.info.branch} from commit ${ensured.info.baseRef.slice(0, 12)}. ` +
+                    `Your earlier commits are not on it.)`;
+              }
+            }
+
             surface = createSubagentSurface(name);
             await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
@@ -2704,7 +2860,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                   .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
               );
               mkdirSync(dirname(resumeMsgFile), { recursive: true });
-              writeFileSync(resumeMsgFile, message, "utf8");
+              writeFileSync(resumeMsgFile, worktreeNotice ? `${worktreeNotice}\n\n${message}` : message, "utf8");
               parts.push(shellEscape(`@${resumeMsgFile}`));
             }
 
@@ -2737,7 +2893,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
             // Resume in the subagent's original cwd so its tools (safe_bash, edits)
             // operate where they did before.
-            const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
+            const resumeCdPrefix = `${resumeSetupPrefix}${loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : ""}`;
 
             // The session file is reused, so drop any exit-code file left by an
             // earlier run before launching — otherwise it would read as an
@@ -2787,6 +2943,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 source: "pi",
                 startTimeMs: startTime,
               }),
+              ...(resumeWorktree ? { worktree: resumeWorktree } : {}),
             };
             registerRunningSubagent(running);
             registered = true;
@@ -2835,6 +2992,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                       ...(result.stats ? { stats: result.stats } : {}),
                       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
                       ...(result.paneLost ? { paneLost: true } : {}),
+                      ...(result.worktree ? { worktree: result.worktree } : {}),
                     },
                   },
                   { triggerTurn: true, deliverAs: "steer" },

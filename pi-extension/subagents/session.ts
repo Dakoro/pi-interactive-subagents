@@ -1,3 +1,4 @@
+import type { WorktreeInfo } from "./worktree.ts";
 import {
   closeSync,
   existsSync,
@@ -110,6 +111,8 @@ export interface SubagentLoadout {
   cwd: string | null;
   /** PI_CODING_AGENT_DIR the subagent resolved config/extensions from, or null. */
   agentDir: string | null;
+  /** Git worktree the subagent works in (`cwd` is inside it), absent without `worktree`. */
+  worktree?: WorktreeInfo | null;
 }
 
 /** Path of the loadout sidecar written next to a subagent session file. */

@@ -33,7 +33,7 @@ The Herdr backend:
 
 Completion is detected from files, not from the screen. Once the child exits, its launch script writes the exit code to `<session>.exitcode`. The parent checks the exit files every second, which costs no process. Reading `__SUBAGENT_DONE_<code>__` from the last pane lines is only a fallback for both backends, because a terminal emulator can drop or overwrite that line: the pane is read once at start, then every 10 seconds, so watching N subagents no longer spawns N `herdr`/`tmux` processes per second. If the pane cannot be read 3 times in a row (about 30 seconds) and no exit file appears, the subagent is reported as "pane lost (outcome unknown)" instead of being watched forever.
 
-The parent widget and session registry remain responsible for result delivery and `subagent_message` resume. Herdr's `idle`/`done` display is not used as proof of task success. No Herdr-wide layout is applied beyond the subagent column, no worktree isolation is added, and automatic recovery after a Herdr server restart is outside this adaptation. For restricted children, use this extension's saved-loadout resume path rather than assuming a native Herdr resume restores their restrictions.
+The parent widget and session registry remain responsible for result delivery and `subagent_message` resume. Herdr's `idle`/`done` display is not used as proof of task success. No Herdr-wide layout is applied beyond the subagent column, worktree isolation is opt-in (see [Worktrees](#worktrees)), and automatic recovery after a Herdr server restart is outside this adaptation. For restricted children, use this extension's saved-loadout resume path rather than assuming a native Herdr resume restores their restrictions.
 
 Bundled model defaults are unchanged (`openrouter/z-ai/glm-5.3`). Set `model` in your local agent definitions or pass a model override to use your configured local provider.
 
@@ -65,7 +65,7 @@ The live test creates and closes temporary panes. It checks script execution, a 
 | Long result (`PI_SUBAGENT_RESULT_INLINE_CHARS=300`) | Parent received an excerpt and the result file path, then read the file |
 | README summary task | Twice the subagent acted on the README's tool-call examples; with the data-not-instructions notice it summarized on the first try (one run) |
 
-Not yet validated live: Claude Code children (`cli: claude`) under Herdr, the pane-lost path, more than two stacked siblings, a worker spawning its own children, and the tmux backend after these changes (its unit tests pass).
+Not yet validated live: worktree spawns (covered by unit tests and a simulated end-to-end test), Claude Code children (`cli: claude`) under Herdr, the pane-lost path, more than two stacked siblings, a worker spawning its own children, and the tmux backend after these changes (its unit tests pass).
 
 ## How it works
 
@@ -113,6 +113,7 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 | `name` | string | agent name | Display name for the pane and widget. Unique per session — a name already used by a running or finished subagent, explicit or defaulted, is auto-suffixed (`scout`, `scout-2`, …); the launch result gives the final name |
 | `model` | string | agent's model | Override the model for this spawn |
 | `cwd` | string | agent's `cwd` | Working directory (see [Role folders](#role-folders)) |
+| `worktree` | boolean | agent's `worktree` | Run in its own git worktree and branch (see [Worktrees](#worktrees)) |
 
 ### Results
 
@@ -127,6 +128,32 @@ A pi session runs at most **10** sub-agent processes at a time. Set `PI_SUBAGENT
 - The limit is per pi process. A worker that spawns its own children has its own limit, so a tree of agents can run more processes in total. Size the limit to the parallel requests your model server can serve.
 - A worker whose children are still queued does not auto-exit.
 - When the session ends, queued sub-agents are dropped without starting.
+
+### Worktrees
+
+With `worktree: true` (spawn parameter, or `worktree: true` in the agent's frontmatter; the parameter wins), the sub-agent works in its own git worktree, on a new branch created from the caller's `HEAD`. Parallel sub-agents that change files cannot collide, and their changes stay out of your checkout until you merge them.
+
+```typescript
+subagent({ agent: "worker", name: "fix-login", task: "Fix the login redirect", worktree: true });
+```
+
+- **Where.** `<repo>.worktrees/<name>-<run-id>` next to the main checkout, on branch `subagent/<name>-<run-id>`. Set `PI_SUBAGENT_WORKTREE_ROOT` to put them elsewhere. A `cwd` inside the checkout is kept: `cwd: "src"` starts the sub-agent in `<worktree>/src`. Worktrees of nested sub-agents also go next to the main checkout.
+- **What it starts from.** The caller's last commit. Uncommitted changes in your checkout are **not** in the worktree; the launch result says how many there are.
+- **What the sub-agent is told.** Its worktree, branch and base commit; to commit on its branch if it has a shell tool; not to switch branches, merge, rebase or push, nor change files outside the worktree. This is an instruction, not a restriction: an agent with `bash` can still do these things.
+- **What the parent receives.** After the sub-agent's final message: the worktree, the branch, the number of commits since the base and of uncommitted changes, `git diff --stat` against the base, and ready-to-run review, merge and remove commands. A warning is added if the worktree is no longer on its branch.
+- **Clean runs leave nothing.** A worktree with no commit and no change is removed with its branch when the sub-agent finishes. Otherwise it is kept until you remove it.
+- **Resume.** `subagent_message` resumes the sub-agent in its worktree. If the worktree was removed, it is recreated on its branch, or, if the branch was deleted too, on a new branch from the current `HEAD`; the resumed sub-agent is told which.
+- **Setup.** A new worktree has no untracked files: no `.env`, no virtualenv, no `node_modules`. Set `PI_SUBAGENT_WORKTREE_SETUP` to an executable script (absolute, or relative to the caller's directory). It runs in the pane, in the worktree root, before the sub-agent starts, with the caller's checkout as `$1`. If it fails, the sub-agent does not start and is reported with the script's exit code. Example:
+
+  ```bash
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cp "$1/.env" . 2>/dev/null || true
+  [ -f uv.lock ] && uv sync --quiet
+  ```
+
+  Only point this variable at a script you trust: it runs with your user's rights.
+- **Requirements.** The target directory must be in a git checkout that has at least one commit; otherwise the spawn is refused before any pane is created. `cli: claude` agents are supported. The concurrency limit still applies, and with a local model server it is usually the real limit on parallel work, not git.
 
 ### Messaging
 
@@ -198,6 +225,7 @@ You are a specialized agent that does X...
 | `disable-model-invocation` | boolean | Hide from `subagents_list`; still spawnable by explicit name |
 | `final-message` | string | `summary` (default) or `task`. With `task`, the child is told that its final message is exactly the result the task specifies (for example a JSON object), instead of a summary of its work |
 | `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi |
+| `worktree` | boolean | Default for the `worktree` spawn parameter (see [Worktrees](#worktrees)) |
 
 ### session-mode
 
