@@ -120,6 +120,11 @@ export interface SubagentLoadout {
   /** Git worktree the subagent works in (`cwd` is inside it), absent without `worktree`. */
   worktree?: WorktreeInfo | null;
   /**
+   * `rpc` when the subagent ran as `pi --mode rpc` (no pane); resumes use the
+   * same transport. Absent (pane) for older loadouts.
+   */
+  transport?: "pane" | "rpc";
+  /**
    * Read scope of an audit subagent at launch (PI_SUBAGENT_READ_DIRS / _FILES),
    * replayed on resume. Absent for other agents and for older loadouts.
    */

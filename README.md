@@ -97,7 +97,7 @@ export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
 | `subagents_list` | List available agent definitions |
 | `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question and wait for the reply |
 
-There is also a `/subagent <agent> <task>` command for spawning directly.
+There is also a `/subagent <agent> <task>` command for spawning directly, and `/subagent-attach <name>` to take a sub-agent over in an interactive pane (see [RPC transport](#rpc-transport)).
 
 ### Spawning
 
@@ -154,6 +154,31 @@ subagent({ agent: "worker", name: "fix-login", task: "Fix the login redirect", w
 
   Only point this variable at a script you trust: it runs with your user's rights.
 - **Requirements.** The target directory must be in a git checkout that has at least one commit; otherwise the spawn is refused before any pane is created. `cli: claude` agents are supported. The concurrency limit still applies, and with a local model server it is usually the real limit on parallel work, not git.
+
+### RPC transport
+
+By default a sub-agent runs in a Herdr or tmux pane. With `transport: rpc` in its frontmatter, it runs instead as `pi --mode rpc`, a child process of your pi, with no pane: the task and skill commands go to it as JSONL on stdin, and its exit ends the run.
+
+```markdown
+---
+name: scout
+tools: read, grep, find, ls
+auto-exit: true
+transport: rpc
+---
+```
+
+- **For autonomous pi agents only.** `transport: rpc` requires `auto-exit: true` (and no `interactive: true`), and is refused with `cli: claude`. Interactive and Claude Code agents keep their pane.
+- **No multiplexer needed.** An RPC agent can be spawned, messaged and resumed outside Herdr or tmux. A resume uses the transport recorded in the session's loadout.
+- **Same channels as a pane.** Steering, `ask_question`, the status widget, the error sidecar and the result all work as for a pane sub-agent: they go through files that `subagent-done.ts` writes in both transports. The sandbox (tools, extensions, model, read scope, worktree) is the same.
+- **Logs.** The launch script is in `subagent-scripts/` as usual; the RPC responses and events (without streaming deltas) and pi's stderr are appended to `<session>.rpc.log`.
+- **Take over with `/subagent-attach <name>`.** The command stops a running RPC sub-agent (its turn in progress is aborted; what it already wrote stays in the session) and reopens its session in an interactive pane, without auto-exit. The stopped run reports a hand-over that does not wake the parent; the result comes when you quit pi in the pane. The command also reopens a finished sub-agent of either transport. It needs Herdr or tmux.
+
+Limits:
+
+- **No live view.** You see an RPC sub-agent through the widget, its session file and `<session>.rpc.log`, not a terminal. Attach to watch or drive it.
+- **It dies with your pi.** RPC children are stopped when the session shuts down; their sessions stay resumable. After `/reload`, a running RPC child keeps running but its result is no longer reported: resume it by name to get its answer.
+- **A question nobody answers keeps the process alive** until you reply, attach, or end the session (a pane agent would keep its pane open instead).
 
 ### Messaging
 
@@ -226,6 +251,7 @@ You are a specialized agent that does X...
 | `final-message` | string | `summary` (default) or `task`. With `task`, the child is told that its final message is exactly the result the task specifies (for example a JSON object), instead of a summary of its work |
 | `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi |
 | `worktree` | boolean | Default for the `worktree` spawn parameter (see [Worktrees](#worktrees)) |
+| `transport` | string | `pane` (default) or `rpc`: run as a `pi --mode rpc` child process with no pane (see [RPC transport](#rpc-transport)) |
 
 ### session-mode
 
@@ -293,7 +319,7 @@ Status display is configured via `config.json` in the extension directory (copy 
 ## Requirements
 
 - [pi](https://github.com/badlogic/pi-mono)
-- [Herdr](https://github.com/herdrdev/herdr) 0.9.5 or [tmux](https://github.com/tmux/tmux)
+- [Herdr](https://github.com/herdrdev/herdr) 0.9.5 or [tmux](https://github.com/tmux/tmux) (not needed for agents that only use `transport: rpc`)
 
 ```bash
 tmux new -A -s pi 'pi'

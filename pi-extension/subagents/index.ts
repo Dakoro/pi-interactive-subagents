@@ -67,6 +67,7 @@ import {
 import { clearSteerDir, takeSteerMessages, writeSteerMessage } from "./steer.ts";
 import { LaunchScheduler, type ReleaseSlot } from "./concurrency.ts";
 import { presentSummary, resultFilePath, writeResultFile } from "./results.ts";
+import { sendRpcTask, startRpcChild, waitForRpcExit, writeRpcLaunchScript, type RpcChild } from "./rpc.ts";
 import {
   createSubagentWorktree,
   ensureSubagentWorktree,
@@ -173,6 +174,18 @@ interface AgentDefaults {
   finalMessage?: "summary" | "task";
   /** Default for the `worktree` spawn parameter. */
   worktree?: boolean;
+  /**
+   * How the subagent runs: `pane` (default) in a Herdr or tmux pane, or `rpc`
+   * as `pi --mode rpc`, a child process of this pi, with no pane. `rpc`
+   * requires `auto-exit: true` and is for pi agents only.
+   */
+  transport?: SubagentTransport;
+}
+
+type SubagentTransport = "pane" | "rpc";
+
+function parseTransport(value: string | undefined): SubagentTransport | undefined {
+  return value === "pane" || value === "rpc" ? value : undefined;
 }
 
 type AgentSource = "package" | "global" | "project";
@@ -350,6 +363,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
       getFrontmatterValue(frontmatter, "disable-model-invocation")?.toLowerCase() === "true",
     finalMessage: parseFinalMessage(getFrontmatterValue(frontmatter, "final-message")),
     worktree: parseOptionalBoolean(getFrontmatterValue(frontmatter, "worktree")),
+    transport: parseTransport(getFrontmatterValue(frontmatter, "transport")),
   };
 }
 
@@ -546,6 +560,18 @@ function getSpawnRestrictionError(agentName: string, defs: AgentDefaults | null)
       `Agent "${agentName}" could not be loaded. Check that its definition file has valid ` +
       `frontmatter and that its \`name:\` field matches "${agentName}".`
     );
+  }
+  if (defs.transport === "rpc") {
+    if (defs.cli === "claude") {
+      return `Agent "${agentName}" sets \`transport: rpc\` with \`cli: claude\`: the RPC transport runs pi only.`;
+    }
+    if (!defs.autoExit || defs.interactive === true) {
+      return (
+        `Agent "${agentName}" sets \`transport: rpc\` but is not an autonomous agent: an RPC subagent has no pane ` +
+        `to talk to, so it needs \`auto-exit: true\` (and no \`interactive: true\`). Use the pane transport, or ` +
+        `take it over later with /subagent-attach.`
+      );
+    }
   }
   if (defs.cli === "claude") return null;
   const grantSpawning = !!(defs.subagentAgents && defs.subagentAgents.length > 0);
@@ -824,6 +850,8 @@ interface SubagentResult {
   /** Branch, commits and diff stat of the subagent's worktree, when it had one. */
   worktreeReport?: string;
   worktree?: WorktreeInfo & { commits: number; uncommitted: number; removed: boolean };
+  /** The run was stopped by /subagent-attach; it continues in a pane. */
+  handedOver?: boolean;
 }
 
 /**
@@ -864,6 +892,10 @@ interface RunningSubagent {
   worktree?: WorktreeInfo;
   /** Uncommitted changes in the caller's checkout when the worktree was created (not in the worktree). */
   worktreeCallerUncommitted?: number;
+  /** The `pi --mode rpc` child, for the RPC transport (its surface is `rpc:<id>`). */
+  rpc?: RpcChild;
+  /** Set by /subagent-attach: the run was stopped so the user can continue it in a pane. */
+  handedOver?: boolean;
 }
 
 /** All currently running subagents, keyed by id. */
@@ -887,10 +919,15 @@ const launchingSurfaces = new Map<string, number>();
 const launchScheduler = new LaunchScheduler(undefined, () => updateWidget());
 const LAUNCHING_SURFACE_TTL_MS = 30_000;
 
+/** RPC subagents have no pane; their surface is a placeholder `rpc:<id>`. */
+function isRpcSurface(surface: string): boolean {
+  return surface.startsWith("rpc:");
+}
+
 /** Surfaces of this session's live subagents (running or being launched). */
 function liveSiblingSurfaces(now = Date.now()): string[] {
   const surfaces = new Set<string>();
-  for (const running of runningSubagents.values()) surfaces.add(running.surface);
+  for (const running of runningSubagents.values()) if (!isRpcSurface(running.surface)) surfaces.add(running.surface);
   for (const [surface, createdAt] of launchingSurfaces) {
     if (now - createdAt <= LAUNCHING_SURFACE_TTL_MS) surfaces.add(surface);
     else launchingSurfaces.delete(surface);
@@ -1475,6 +1512,8 @@ function resolveResumeLaunchBehavior(): { autoExit: boolean; interactive: boolea
 
 export const __test__ = {
   parseAgentDefinition,
+  startSessionProcess,
+  handOverRpcSubagent,
   launchScheduler,
   borderLine,
   getShellReadyDelayMs,
@@ -1622,6 +1661,21 @@ function appendReadGuardEnv(envParts: string[], scope: ReadGuardScope | null): v
   }
 }
 
+/** Skill commands (`/skill:name`) for an agent's `skills:` list. */
+function skillCommands(skills: string | undefined): string[] {
+  return (skills ?? "").split(",").map((s) => s.trim()).filter(Boolean).map((skill) => `/skill:${skill}`);
+}
+
+/** Lowercase, dash-separated name for launch script files. */
+function safeScriptName(name: string): string {
+  return (name || "subagent")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, "")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "") || "subagent";
+}
+
 /**
  * Launch a subagent: creates the multiplexer pane, builds the command, and
  * sends it. Returns a RunningSubagent — does NOT poll.
@@ -1690,17 +1744,20 @@ async function launchSubagent(
 
   // Use pre-created surface (parallel mode) or create a new one.
   // For new surfaces, pause briefly so the shell is ready before sending the command.
+  // The RPC transport runs pi as a child process: no pane, no shell delay.
+  const useRpc = agentDefs?.transport === "rpc";
   const surfacePreCreated = !!options?.surface;
   let surface: string;
   try {
-    surface = options?.surface ?? createSubagentSurface(params.name);
+    surface = useRpc ? `rpc:${id}` : options?.surface ?? createSubagentSurface(params.name);
   } catch (err) {
     // No pane, no subagent: drop the worktree created for it.
     if (worktree) summarizeSubagentWorktree(worktree, { removeIfClean: true });
     throw err;
   }
+  let rpcChild: RpcChild | undefined;
   try {
-  if (!surfacePreCreated) {
+  if (!surfacePreCreated && !useRpc) {
     await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
   }
 
@@ -1847,6 +1904,7 @@ async function launchSubagent(
     agentDir: resolvedAgentDir,
     worktree: worktree ?? null,
     readGuard,
+    transport: useRpc ? "rpc" : "pane",
   };
   writeSubagentLoadout(subagentSessionFile, loadout);
 
@@ -1856,7 +1914,9 @@ async function launchSubagent(
   applySandboxToParts(parts, loadout, { artifactDir, name: params.name });
 
   // Build env prefix: subagent identity + config dir propagation + spawn allowlist
-  const envParts: string[] = [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
+  // An RPC child has no pane: its own subagents (if any) detect the
+  // multiplexer from the inherited environment.
+  const envParts: string[] = useRpc ? [] : [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
   appendReadGuardEnv(envParts, loadout.readGuard ?? null);
 
   if (resolvedAgentDir) {
@@ -1879,8 +1939,43 @@ async function launchSubagent(
   envParts.push(`PI_SUBAGENT_SESSION=${shellEscape(subagentSessionFile)}`);
   envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
   envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-  envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+  if (!useRpc) envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
   const envPrefix = envParts.join(" ") + " ";
+
+  if (useRpc) {
+    // RPC mode takes no prompt arguments: the task and skill commands are sent
+    // on stdin once pi is up, in the order the positional arguments use.
+    parts.push("--mode", "rpc");
+    const command = `${setupPrefix}cd ${shellEscape(targetCwdForSession)} && ${envPrefix}exec ${parts.join(" ")}`;
+    clearSteerDir(subagentSessionFile);
+    const launchScriptFile = join(artifactDir, "subagent-scripts", `${safeScriptName(params.name)}-${id}.sh`);
+    writeRpcLaunchScript(launchScriptFile, command, [
+      `# RPC subagent launch script for ${params.name} (stdin/stdout carry pi's RPC protocol)`,
+      `# Generated: ${new Date().toISOString()}`,
+      `# Session: ${subagentSessionFile}`,
+    ]);
+    rpcChild = startRpcChild({ scriptPath: launchScriptFile, logFile: `${subagentSessionFile}.rpc.log` });
+    await sendRpcTask(rpcChild, fullTask, skillCommands(effectiveSkills));
+
+    const running: RunningSubagent = {
+      id,
+      name: params.name,
+      task: params.task,
+      agent: params.agent,
+      surface,
+      startTime,
+      sessionFile: subagentSessionFile,
+      launchScriptFile,
+      activityFile,
+      artifactDir,
+      interactive: false,
+      statusState: createStatusState({ source: "pi", startTimeMs: startTime }),
+      rpc: rpcChild,
+      ...(worktree ? { worktree, worktreeCallerUncommitted } : {}),
+    };
+    registerRunningSubagent(running);
+    return running;
+  }
 
   // Pass task and skill prompts to the sub-agent.
   // Only full-context fork mode gets a direct task argument because it already
@@ -1961,6 +2056,7 @@ async function launchSubagent(
   registerRunningSubagent(running);
   return running;
   } catch (err) {
+    if (rpcChild) await rpcChild.stop(2_000);
     if (!surfacePreCreated) {
       launchingSurfaces.delete(surface);
       closeSurfaceQuietly(surface);
@@ -2052,6 +2148,7 @@ function deliverPendingQuestion(running: RunningSubagent): void {
  * the pane may already be gone (closed by hand, or the reason the poll ended).
  */
 function closeSurfaceQuietly(surface: string): void {
+  if (isRpcSurface(surface)) return;
   try {
     closeSurface(surface);
   } catch {}
@@ -2071,16 +2168,33 @@ async function watchSubagent(
   const moduleSignal = getModuleAbortSignal();
 
   try {
-    const result = await pollForExit(surface, AbortSignal.any([signal, moduleSignal]), {
-      interval: 1000,
-      sessionFile,
-      sentinelFile: running.sentinelFile,
-      exitCodeFile: running.exitCodeFile,
-      onTick() {
-        observeRunningSubagent(running);
-        deliverPendingQuestion(running);
-      },
-    });
+    const onTick = () => {
+      observeRunningSubagent(running);
+      deliverPendingQuestion(running);
+    };
+    const result = running.rpc
+      ? await waitForRpcExit(running.rpc, AbortSignal.any([signal, moduleSignal]), { sessionFile, onTick })
+      : await pollForExit(surface, AbortSignal.any([signal, moduleSignal]), {
+          interval: 1000,
+          sessionFile,
+          sentinelFile: running.sentinelFile,
+          exitCodeFile: running.exitCodeFile,
+          onTick,
+        });
+    if (running.handedOver) {
+      // /subagent-attach stopped the run to reopen it in a pane: what the
+      // child said so far is in the session; the pane run reports its own result.
+      runningSubagents.delete(running.id);
+      return {
+        name,
+        task,
+        summary: `Subagent "${name}" was handed over to the user (/subagent-attach); it continues in a pane.`,
+        exitCode: 0,
+        elapsed: Math.floor((Date.now() - startTime) / 1000),
+        sessionFile,
+        handedOver: true,
+      };
+    }
     // The poll may have ended on another signal (e.g. the `.exit` error
     // sidecar) before the script wrote its exit code; drop it so it can't be
     // mistaken for the completion of a later resume of the same session.
@@ -2187,6 +2301,9 @@ async function watchSubagent(
     // aborting `signal`; leave live subagent panes running in that case.
     if (!moduleSignal.aborted || signal.aborted) {
       closeSurfaceQuietly(surface);
+      // An RPC child dies with its pipe anyway; stop it cleanly. On /reload
+      // it keeps running, but nothing reports its result (see README).
+      if (running.rpc) await running.rpc.stop(2_000);
     }
     runningSubagents.delete(running.id);
 
@@ -2209,6 +2326,162 @@ async function watchSubagent(
       elapsed: Math.floor((Date.now() - startTime) / 1000),
       error: err?.message ?? String(err),
     };
+  }
+}
+
+/**
+ * Stop a running RPC subagent so its session can be reopened in a pane. Its
+ * watcher then reports a hand-over instead of a result. Resolves once the
+ * child has exited (the session file is no longer being written).
+ */
+async function handOverRpcSubagent(running: RunningSubagent): Promise<void> {
+  if (!running.rpc) throw new Error(`Subagent "${running.name}" is not an RPC subagent.`);
+  running.handedOver = true;
+  await running.rpc.stop();
+  // Let the watcher see the exit and drop the entry before the pane registers.
+  for (let i = 0; i < 50 && runningSubagents.get(running.id) === running; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+interface SessionProcessOptions {
+  id: string;
+  name: string;
+  /** Session file to continue (`pi --session`). */
+  sessionPath: string;
+  loadout: SubagentLoadout;
+  artifactDir: string;
+  /** Recorded as the run's task in the widget and result. */
+  task: string;
+  startTime: number;
+  /** First user message of this run; none opens the session idle (pane only). */
+  message?: string;
+  transport: SubagentTransport;
+  autoExit: boolean;
+  interactive: boolean;
+  /** Shell commands run before `cd` (worktree setup). */
+  setupPrefix?: string;
+  worktree?: WorktreeInfo;
+  /** Used in the launch script name and header: "resume", "attach". */
+  purpose: string;
+}
+
+/**
+ * Start a process on an existing subagent session, with the sandbox recorded
+ * in its loadout: in a new pane, or as an RPC child. The caller registers the
+ * returned RunningSubagent; on failure the pane or child is cleaned up here.
+ */
+async function startSessionProcess(o: SessionProcessOptions): Promise<RunningSubagent> {
+  const { id, name, sessionPath, loadout, artifactDir } = o;
+  const useRpc = o.transport === "rpc";
+  if (useRpc && !o.message?.trim()) {
+    throw new Error(`An RPC subagent needs a message to run: "${name}" would wait for input it can never get.`);
+  }
+  let surface: string | undefined;
+  let child: RpcChild | undefined;
+  try {
+    surface = useRpc ? `rpc:${id}` : createSubagentSurface(name);
+    if (!useRpc) await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+
+    const parts = ["pi", "--session", shellEscape(sessionPath)];
+    // subagent-done lets the agent end its run (and carries steering, questions, status).
+    parts.push("-e", shellEscape(join(SUBAGENTS_DIR, "subagent-done.ts")));
+    const activityFile = getSubagentActivityFile(artifactDir, id);
+    mkdirSync(dirname(activityFile), { recursive: true });
+    // Replay the model, identity, and default-deny tool/extension sandbox.
+    applySandboxToParts(parts, loadout, { artifactDir, name });
+
+    let messageFile: string | undefined;
+    if (useRpc) {
+      parts.push("--mode", "rpc");
+    } else if (o.message) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      messageFile = join(artifactDir, "subagent-resume", `${safeScriptName(name)}-${stamp}.md`);
+      mkdirSync(dirname(messageFile), { recursive: true });
+      writeFileSync(messageFile, o.message, "utf8");
+      parts.push(shellEscape(`@${messageFile}`));
+    }
+
+    // Replay the snapshot's config dir + spawn whitelist so the process
+    // resolves the same agents/extensions and keeps the same nested-spawn
+    // restriction it originally ran with.
+    const envParts: string[] = useRpc ? [] : [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
+    const readGuard = resolveResumeReadGuard(loadout);
+    const readGuardError = getReadGuardScopeError(name, readGuard, "resume");
+    if (readGuardError) throw new Error(readGuardError);
+    appendReadGuardEnv(envParts, readGuard);
+    const agentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
+    if (agentDir) envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(agentDir)}`);
+    if (loadout.toolAllowlist?.split(",").includes("sandbox_run")) {
+      envParts.push(`PI_SANDBOX_RUN_SCRIPT=${shellEscape(getTrustedSandboxScriptPath())}`);
+    }
+    if (loadout.spawnable && loadout.spawnable.length > 0) {
+      envParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
+    }
+    if (loadout.agent) envParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
+    envParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
+    envParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
+    envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
+    if (!useRpc) envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+    envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
+    if (o.autoExit) envParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
+    const envPrefix = envParts.join(" ") + " ";
+
+    // Run in the subagent's original cwd so its tools operate where they did before.
+    const cdPrefix = `${o.setupPrefix ?? ""}${loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : ""}`;
+
+    // The session file is reused: drop an exit-code file left by an earlier
+    // run (it would read as an immediate completion), and messages queued to
+    // an earlier run that never read them (already reported with its result).
+    const exitCodeFile = exitCodeFileFor(sessionPath);
+    rmSync(exitCodeFile, { force: true });
+    clearSteerDir(sessionPath);
+    const launchScriptFile = join(
+      artifactDir,
+      "subagent-scripts",
+      `${safeScriptName(name)}-${o.purpose}-${Date.now()}.sh`,
+    );
+    const header = [
+      `# Subagent ${o.purpose} script for ${name}${useRpc ? " (RPC: stdin/stdout carry pi's RPC protocol)" : ""}`,
+      `# Generated: ${new Date().toISOString()}`,
+      `# Session: ${sessionPath}`,
+      ...(useRpc ? [] : [`# Surface: ${surface}`]),
+      ...(messageFile ? [`# Message file: ${messageFile}`] : []),
+    ];
+    if (useRpc) {
+      writeRpcLaunchScript(launchScriptFile, `${cdPrefix}${envPrefix}exec ${parts.join(" ")}`, header);
+      child = startRpcChild({ scriptPath: launchScriptFile, logFile: `${sessionPath}.rpc.log` });
+      await sendRpcTask(child, o.message!);
+    } else {
+      sendLongCommand(surface, `${cdPrefix}${envPrefix}${parts.join(" ")}${buildExitTrailer(exitCodeFile)}`, {
+        scriptPath: launchScriptFile,
+        scriptPreamble: header.join("\n"),
+      });
+    }
+
+    return {
+      id,
+      name,
+      agent: loadout.agent ?? undefined,
+      task: o.task,
+      surface,
+      startTime: o.startTime,
+      sessionFile: sessionPath,
+      launchScriptFile,
+      activityFile,
+      ...(useRpc ? { rpc: child } : { exitCodeFile }),
+      artifactDir,
+      interactive: o.interactive,
+      statusState: createStatusState({ source: "pi", startTimeMs: o.startTime }),
+      ...(o.worktree ? { worktree: o.worktree } : {}),
+    };
+  } catch (err) {
+    if (child) await child.stop(2_000);
+    if (surface) {
+      launchingSurfaces.delete(surface);
+      closeSurfaceQuietly(surface);
+    }
+    throw err;
   }
 }
 
@@ -2277,9 +2550,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               ...(result.stats ? { stats: result.stats } : {}),
               ...(result.resultFile ? { resultFile: result.resultFile } : {}),
               ...(result.worktree ? { worktree: result.worktree } : {}),
+              ...(result.handedOver ? { handedOver: true } : {}),
             },
           },
-          { triggerTurn: true, deliverAs: "steer" },
+          // A hand-over is not an outcome: the pane run reports the result.
+          { triggerTurn: !result.handedOver, deliverAs: "steer" },
         );
       })
       .catch((err) => {
@@ -2408,6 +2683,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     if (moduleAbort) moduleAbort.abort();
     for (const [_id, agent] of runningSubagents) {
       agent.abortController?.abort();
+      // The session ends: stop RPC children now (the abort above stops them
+      // too, through the watcher). Their sessions stay resumable.
+      void agent.rpc?.stop(2_000);
     }
     runningSubagents.clear();
     // Launches still waiting for a slot never start: this session is ending.
@@ -2535,9 +2813,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           }
         }
 
-        // Validate prerequisites (need mux + a session file to derive the
-        // artifact dir that hosts this session's name registry).
-        if (!isMuxAvailable()) {
+        // Validate prerequisites (need mux, except for an RPC agent, and a
+        // session file to derive the artifact dir that hosts this session's
+        // name registry).
+        if (requestedDefs?.transport !== "rpc" && !isMuxAvailable()) {
           return muxUnavailableResult();
         }
 
@@ -2827,10 +3106,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: "queued", position: queuedPosition } };
         }
 
-        if (!isMuxAvailable()) {
-          return muxUnavailableResult();
-        }
-
         // ── Steer a running subagent ──
         // A name that matches a currently-running subagent always steers it.
         const runningMatch = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
@@ -2903,6 +3178,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         if (loadoutError) {
           return { content: [{ type: "text" as const, text: loadoutError }], details: { error: loadoutError } };
         }
+        // A pane resume needs a multiplexer; an RPC subagent resumes as a child process.
+        if (loadout.transport !== "rpc" && !isMuxAvailable()) {
+          return muxUnavailableResult();
+        }
         const resumeScopeError = getReadGuardScopeError(requestedName, resolveResumeReadGuard(loadout), "resume");
         if (resumeScopeError) {
           return {
@@ -2922,7 +3201,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const startResume = async (release: ReleaseSlot) => {
           startTime = Date.now(); // a queued resume starts its clock when it launches
           let registered = false;
-          let surface: string | undefined;
           try {
             // Record entry count before resuming so we can extract new messages.
             // Count lines cheaply (no per-line JSON.parse) so resuming a large
@@ -2950,127 +3228,23 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               }
             }
 
-            surface = createSubagentSurface(name);
-            await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
-
-            // Build pi resume command
-            const parts = ["pi", "--session", shellEscape(sessionPath)];
-
-            // Load subagent-done extension so the agent can self-terminate if needed
-            const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
-            parts.push("-e", shellEscape(subagentDonePath));
-
-            const sessionId = ctx.sessionManager.getSessionId();
-            const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
-            const activityFile = getSubagentActivityFile(artifactDir, id);
-            mkdirSync(dirname(activityFile), { recursive: true });
-
-            // Replay the model, identity, and default-deny tool/extension sandbox.
-            applySandboxToParts(parts, loadout, { artifactDir, name });
-
-            let resumeMsgFile: string | undefined;
-            if (params.message) {
-              const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-              resumeMsgFile = join(
-                artifactDir,
-                "subagent-resume",
-                `${name
-                  .toLowerCase()
-                  .replace(/[^a-z0-9\s-]/g, "")
-                  .replace(/\s+/g, "-")
-                  .replace(/-+/g, "-")
-                  .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
-              );
-              mkdirSync(dirname(resumeMsgFile), { recursive: true });
-              writeFileSync(resumeMsgFile, worktreeNotice ? `${worktreeNotice}\n\n${message}` : message, "utf8");
-              parts.push(shellEscape(`@${resumeMsgFile}`));
-            }
-
-            // Build env prefix — replay the snapshot's config dir + spawn whitelist
-            // so the resumed process resolves the same agents/extensions and keeps
-            // the same nested-spawn restriction it originally ran with.
-            const resumeEnvParts: string[] = [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
-            const resumeReadGuard = resolveResumeReadGuard(loadout);
-            const resumeReadGuardError = getReadGuardScopeError(name, resumeReadGuard, "resume");
-            if (resumeReadGuardError) throw new Error(resumeReadGuardError);
-            appendReadGuardEnv(resumeEnvParts, resumeReadGuard);
-            const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
-            if (resumeAgentDir) {
-              resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);
-            }
-            if (loadout.toolAllowlist?.split(",").includes("sandbox_run")) {
-              resumeEnvParts.push(`PI_SANDBOX_RUN_SCRIPT=${shellEscape(getTrustedSandboxScriptPath())}`);
-            }
-            if (loadout.spawnable && loadout.spawnable.length > 0) {
-              resumeEnvParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
-            }
-            if (loadout.agent) {
-              resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
-            }
-            resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
-            resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
-            resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
-            resumeEnvParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
-            resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-            if (autoExit) {
-              resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
-            }
-            const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
-
-            // Resume in the subagent's original cwd so its tools (safe_bash, edits)
-            // operate where they did before.
-            const resumeCdPrefix = `${resumeSetupPrefix}${loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : ""}`;
-
-            // The session file is reused, so drop any exit-code file left by an
-            // earlier run before launching — otherwise it would read as an
-            // immediate completion.
-            const exitCodeFile = exitCodeFileFor(sessionPath);
-            rmSync(exitCodeFile, { force: true });
-            // Same for messages queued to an earlier run that never read them:
-            // they were already reported with that run's result.
-            clearSteerDir(sessionPath);
-            const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${buildExitTrailer(exitCodeFile)}`;
-            const launchScriptFile = join(
-              artifactDir,
-              "subagent-scripts",
-              `${name
-                .toLowerCase()
-                .replace(/[^a-z0-9\s-]/g, "")
-                .replace(/\s+/g, "-")
-                .replace(/-+/g, "-")
-                .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
-            );
-            sendLongCommand(surface, command, {
-              scriptPath: launchScriptFile,
-              scriptPreamble: [
-                `# Subagent resume script for ${name}`,
-                `# Generated: ${new Date().toISOString()}`,
-                `# Session: ${sessionPath}`,
-                `# Surface: ${surface}`,
-                ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
-              ].join("\n"),
-            });
-
-            // Register as a running subagent for widget tracking
-            const running: RunningSubagent = {
+            const running = await startSessionProcess({
               id,
               name,
-              agent: loadout.agent ?? undefined,
+              sessionPath,
+              loadout,
+              artifactDir: getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId()),
               task: message,
-              surface,
               startTime,
-              sessionFile: sessionPath,
-              launchScriptFile,
-              activityFile,
-              exitCodeFile,
-              artifactDir,
+              message: message ? (worktreeNotice ? `${worktreeNotice}\n\n${message}` : message) : undefined,
+              transport: loadout.transport === "rpc" ? "rpc" : "pane",
+              autoExit,
               interactive,
-              statusState: createStatusState({
-                source: "pi",
-                startTimeMs: startTime,
-              }),
-              ...(resumeWorktree ? { worktree: resumeWorktree } : {}),
-            };
+              setupPrefix: resumeSetupPrefix,
+              worktree: resumeWorktree,
+              purpose: "resume",
+            });
+            const { launchScriptFile } = running;
             registerRunningSubagent(running);
             registered = true;
             startWidgetRefresh();
@@ -3085,7 +3259,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 updateWidget();
 
                 const allEntries = getNewEntries(sessionPath, entryCountBefore);
-                const summary = findLastAssistantMessage(allEntries) ??
+                const summary = result.handedOver ? result.summary : findLastAssistantMessage(allEntries) ??
                   (result.errorMessage
                     ? `Subagent error: ${result.errorMessage}`
                     : result.exitCode !== 0
@@ -3119,9 +3293,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
                       ...(result.paneLost ? { paneLost: true } : {}),
                       ...(result.worktree ? { worktree: result.worktree } : {}),
+                      ...(result.handedOver ? { handedOver: true } : {}),
                     },
                   },
-                  { triggerTurn: true, deliverAs: "steer" },
+                  { triggerTurn: !result.handedOver, deliverAs: "steer" },
                 );
               })
               .catch((err) => {
@@ -3140,10 +3315,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
             return { launchScriptFile };
           } catch (err) {
-            if (surface && !registered) {
-              launchingSurfaces.delete(surface);
-              closeSurfaceQuietly(surface);
-            }
             if (!registered) release();
             throw err;
           } finally {
@@ -3231,6 +3402,133 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       const displayName = agentName[0].toUpperCase() + agentName.slice(1);
       const toolCall = `Use subagent with agent: "${agentName}", name: "${displayName}", task: ${JSON.stringify(taskText)}`;
       pi.sendUserMessage(toolCall);
+    },
+  });
+
+  /**
+   * Reopen a subagent's session in an interactive pane. A running RPC
+   * subagent is stopped first (its turn in progress is aborted; what it
+   * already wrote stays in the session). The pane run has no auto-exit: it
+   * ends when the user quits pi, and its last message is reported as the
+   * result.
+   */
+  async function attachSubagent(requestedName: string, ctx: ExtensionContext): Promise<string> {
+    if (!isMuxAvailable()) throw new Error(muxSetupHint());
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    if (!sessionFile) throw new Error("No session file: start pi with a persistent session to use subagents.");
+    if (reservedNames.has(requestedName)) throw new Error(`Subagent "${requestedName}" is starting or resuming; try again in a moment.`);
+
+    const live = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
+    if (live && !live.rpc) {
+      throw new Error(`Subagent "${requestedName}" already runs in a pane (${live.surface}): switch to it there.`);
+    }
+
+    const parentArtifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId());
+    const entry = resolveNameInRegistry(parentArtifactDir, requestedName);
+    const sessionPath = live?.sessionFile ?? entry?.sessionFile;
+    if (!sessionPath || !existsSync(sessionPath)) throw new Error(`No session found for a subagent named "${requestedName}".`);
+    const loadout = readSubagentLoadout(sessionPath);
+    if (!loadout) throw new Error(`Cannot attach "${requestedName}": no sandbox snapshot (.loadout.json) for its session.`);
+    const restriction = getResumeRestrictionError(requestedName, loadout);
+    if (restriction) throw new Error(restriction);
+
+    reservedNames.add(requestedName);
+    try {
+      if (live) await handOverRpcSubagent(live);
+
+      let setupPrefix = "";
+      let worktree: WorktreeInfo | undefined;
+      if (loadout.worktree) {
+        const ensured = ensureSubagentWorktree(loadout.worktree);
+        worktree = ensured.info;
+        if (ensured.status !== "present") {
+          loadout.worktree = ensured.info;
+          loadout.cwd = worktreeCwd(ensured.info);
+          writeSubagentLoadout(sessionPath, loadout);
+          setupPrefix = worktreeSetupPrefix(ensured.info, resolveWorktreeSetupScript());
+        }
+      }
+
+      const entryCountBefore = countSessionEntryLines(sessionPath);
+      const startTime = Date.now();
+      const running = await startSessionProcess({
+        id: Math.random().toString(16).slice(2, 10),
+        name: requestedName,
+        sessionPath,
+        loadout,
+        artifactDir: parentArtifactDir,
+        task: `(attached by the user)`,
+        startTime,
+        transport: "pane",
+        autoExit: false,
+        interactive: true,
+        setupPrefix,
+        worktree,
+        purpose: "attach",
+      });
+      registerRunningSubagent(running);
+      startWidgetRefresh();
+      startStatusRefresh(pi);
+      const watcherAbort = new AbortController();
+      running.abortController = watcherAbort;
+      watchSubagent(running, watcherAbort.signal)
+        .then((result) => {
+          updateWidget();
+          const summary =
+            findLastAssistantMessage(getNewEntries(sessionPath, entryCountBefore)) ??
+            (result.errorMessage ? `Subagent error: ${result.errorMessage}` : "The user closed the session without a new answer.");
+          pi.sendMessage(
+            {
+              customType: "subagent_result",
+              content: resolveResultPresentation({ ...result, summary, sessionFile: sessionPath }, requestedName),
+              display: true,
+              details: {
+                name: requestedName,
+                task: running.task,
+                ...(loadout.agent ? { agent: loadout.agent } : {}),
+                exitCode: result.exitCode,
+                elapsed: result.elapsed,
+                sessionFile: sessionPath,
+                ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+                ...(result.worktree ? { worktree: result.worktree } : {}),
+              },
+            },
+            { triggerTurn: true, deliverAs: "steer" },
+          );
+        })
+        .catch((err) => {
+          updateWidget();
+          pi.sendMessage(
+            {
+              customType: "subagent_result",
+              content: `Attached session "${requestedName}" error: ${err?.message ?? String(err)}`,
+              display: true,
+              details: { name: requestedName, error: err?.message },
+            },
+            { triggerTurn: true, deliverAs: "steer" },
+          );
+        });
+      return live
+        ? `Stopped the RPC run of "${requestedName}" and reopened its session in ${running.surface}.`
+        : `Reopened the session of "${requestedName}" in ${running.surface}.`;
+    } finally {
+      reservedNames.delete(requestedName);
+    }
+  }
+
+  pi.registerCommand("subagent-attach", {
+    description: "Take over a subagent: reopen its session in an interactive pane (stops it first if it runs over RPC)",
+    handler: async (args, ctx) => {
+      const name = args.trim();
+      if (!name) {
+        ctx.ui.notify("Usage: /subagent-attach <name>", "warning");
+        return;
+      }
+      try {
+        ctx.ui.notify(await attachSubagent(name, ctx), "info");
+      } catch (err: any) {
+        ctx.ui.notify(err?.message ?? String(err), "error");
+      }
     },
   });
 
