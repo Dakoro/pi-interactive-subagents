@@ -41,6 +41,7 @@ import {
   seedSubagentSessionFile,
   summarizeSessionStats,
   writeSubagentLoadout,
+  type ReadGuardScope,
   type SessionStats,
   type SubagentLoadout,
 } from "./session.ts";
@@ -1507,6 +1508,9 @@ export const __test__ = {
   resolveWorktreeSetting,
   getWorktreeSpawnError,
   worktreeSetupPrefix,
+  resolveAuditReadGuard,
+  resolveResumeReadGuard,
+  appendReadGuardEnv,
   runningSubagents,
   formatElapsed,
   formatTokens,
@@ -1535,19 +1539,45 @@ function extractPromptFileFromTask(task: string | undefined): string[] {
   return m ? [m[1]] : [];
 }
 
-function appendAuditReadGuardEnv(
-  envParts: string[],
+/**
+ * Read scope of an audit subagent, or null for any other agent: the audited
+ * directories (PI_AUDIT_TARGET_DIR) and the prompt file named in its task.
+ * Computed once at launch and stored in the loadout, so a resume replays the
+ * same scope even though the task and the parent's environment are gone.
+ */
+function resolveAuditReadGuard(
   agent: string | null | undefined,
-  extraFiles: string[] = [],
-): void {
-  if (!isAuditAgentName(agent)) return;
-  const targetDirs = (process.env.PI_AUDIT_TARGET_DIR ?? "")
-    .split(path.delimiter)
-    .filter(Boolean);
+  task: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): ReadGuardScope | null {
+  if (!isAuditAgentName(agent)) return null;
+  return {
+    dirs: (env.PI_AUDIT_TARGET_DIR ?? "").split(path.delimiter).filter(Boolean),
+    files: extractPromptFileFromTask(task),
+  };
+}
+
+/**
+ * Read scope to replay on resume. A loadout written before scopes were stored
+ * falls back to the parent's current PI_AUDIT_TARGET_DIR, without the prompt
+ * file. Files that no longer exist are dropped: the child resolves every entry
+ * with realpath at startup and would fail on a missing one.
+ */
+function resolveResumeReadGuard(
+  loadout: Pick<SubagentLoadout, "agent" | "readGuard">,
+  env: NodeJS.ProcessEnv = process.env,
+): ReadGuardScope | null {
+  const scope = loadout.readGuard ?? resolveAuditReadGuard(loadout.agent, undefined, env);
+  if (!scope) return null;
+  return { dirs: scope.dirs, files: scope.files.filter((f) => existsSync(f)) };
+}
+
+function appendReadGuardEnv(envParts: string[], scope: ReadGuardScope | null): void {
+  if (!scope) return;
   envParts.push("PI_SUBAGENT_READ_GUARD=1");
-  envParts.push(`PI_SUBAGENT_READ_DIRS=${shellEscape(targetDirs.join(path.delimiter))}`);
-  if (extraFiles.length > 0) {
-    envParts.push(`PI_SUBAGENT_READ_FILES=${shellEscape(extraFiles.join(path.delimiter))}`);
+  envParts.push(`PI_SUBAGENT_READ_DIRS=${shellEscape(scope.dirs.join(path.delimiter))}`);
+  if (scope.files.length > 0) {
+    envParts.push(`PI_SUBAGENT_READ_FILES=${shellEscape(scope.files.join(path.delimiter))}`);
   }
 }
 
@@ -1771,6 +1801,7 @@ async function launchSubagent(
     cwd: targetCwdForSession,
     agentDir: resolvedAgentDir,
     worktree: worktree ?? null,
+    readGuard: resolveAuditReadGuard(params.agent, params.task),
   };
   writeSubagentLoadout(subagentSessionFile, loadout);
 
@@ -1781,7 +1812,7 @@ async function launchSubagent(
 
   // Build env prefix: subagent identity + config dir propagation + spawn allowlist
   const envParts: string[] = [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
-  appendAuditReadGuardEnv(envParts, loadout.agent, extractPromptFileFromTask(params.task));
+  appendReadGuardEnv(envParts, loadout.readGuard ?? null);
 
   if (resolvedAgentDir) {
     envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resolvedAgentDir)}`);
@@ -2896,7 +2927,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             // so the resumed process resolves the same agents/extensions and keeps
             // the same nested-spawn restriction it originally ran with.
             const resumeEnvParts: string[] = [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
-            appendAuditReadGuardEnv(resumeEnvParts, loadout.agent);
+            appendReadGuardEnv(resumeEnvParts, resolveResumeReadGuard(loadout));
             const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
             if (resumeAgentDir) {
               resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);

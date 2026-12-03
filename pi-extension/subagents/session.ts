@@ -1,4 +1,10 @@
 import type { WorktreeInfo } from "./worktree.ts";
+
+/** Directories and files an audit subagent may read (see read-guard.ts). */
+export interface ReadGuardScope {
+  dirs: string[];
+  files: string[];
+}
 import {
   closeSync,
   existsSync,
@@ -113,6 +119,11 @@ export interface SubagentLoadout {
   agentDir: string | null;
   /** Git worktree the subagent works in (`cwd` is inside it), absent without `worktree`. */
   worktree?: WorktreeInfo | null;
+  /**
+   * Read scope of an audit subagent at launch (PI_SUBAGENT_READ_DIRS / _FILES),
+   * replayed on resume. Absent for other agents and for older loadouts.
+   */
+  readGuard?: ReadGuardScope | null;
 }
 
 /** Path of the loadout sidecar written next to a subagent session file. */
