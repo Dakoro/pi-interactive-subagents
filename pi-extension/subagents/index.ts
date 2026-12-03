@@ -13,6 +13,7 @@ import {
   copyFileSync,
   unlinkSync,
   rmSync,
+  statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import {
@@ -1511,6 +1512,7 @@ export const __test__ = {
   resolveAuditReadGuard,
   resolveResumeReadGuard,
   appendReadGuardEnv,
+  getReadGuardScopeError,
   runningSubagents,
   formatElapsed,
   formatTokens,
@@ -1572,6 +1574,45 @@ function resolveResumeReadGuard(
   return { dirs: scope.dirs, files: scope.files.filter((f) => existsSync(f)) };
 }
 
+/**
+ * Why an audit subagent must not start with this read scope, or null when it
+ * can. Without these checks the child either starts unable to read anything
+ * (empty PI_AUDIT_TARGET_DIR) or dies at startup on a missing path, because
+ * read-guard.ts resolves every entry with realpath.
+ */
+function getReadGuardScopeError(
+  name: string,
+  scope: ReadGuardScope | null,
+  action: "launch" | "resume" = "launch",
+): string | null {
+  if (!scope) return null;
+  const what = action === "launch" ? `launch audit agent "${name}"` : `resume audit subagent "${name}"`;
+  if (scope.dirs.length === 0) {
+    return (
+      `Cannot ${what}: PI_AUDIT_TARGET_DIR is empty or unset, so it could read nothing. ` +
+      `Set PI_AUDIT_TARGET_DIR to the directory to audit (several directories: separate them with "${path.delimiter}").`
+    );
+  }
+  for (const dir of scope.dirs) {
+    let isDir = false;
+    try {
+      isDir = statSync(dir).isDirectory();
+    } catch {}
+    if (!isDir) {
+      return action === "launch"
+        ? `Cannot ${what}: the audit target ${dir} (from PI_AUDIT_TARGET_DIR) does not exist or is not a directory.`
+        : `Cannot ${what}: its audit target ${dir} no longer exists or is not a directory. ` +
+          `Restore it, or spawn a fresh audit subagent with the current PI_AUDIT_TARGET_DIR.`;
+    }
+  }
+  for (const file of scope.files) {
+    if (!existsSync(file)) {
+      return `Cannot ${what}: the prompt file ${file} named in its task does not exist.`;
+    }
+  }
+  return null;
+}
+
 function appendReadGuardEnv(envParts: string[], scope: ReadGuardScope | null): void {
   if (!scope) return;
   envParts.push("PI_SUBAGENT_READ_GUARD=1");
@@ -1600,6 +1641,10 @@ async function launchSubagent(
   // unrestricted. The `subagent` tool already returns this error to the model.
   const restrictionError = getSpawnRestrictionError(params.agent, agentDefs);
   if (restrictionError) throw new Error(restrictionError);
+  // Checked again here: a queued launch may start after its target vanished.
+  const readGuard = resolveAuditReadGuard(params.agent, params.task);
+  const readGuardError = getReadGuardScopeError(params.name, readGuard);
+  if (readGuardError) throw new Error(readGuardError);
   const effectiveModel = params.model ?? agentDefs?.model;
   const effectiveTools = agentDefs?.tools;
   const effectiveSkills = agentDefs?.skills;
@@ -1801,7 +1846,7 @@ async function launchSubagent(
     cwd: targetCwdForSession,
     agentDir: resolvedAgentDir,
     worktree: worktree ?? null,
-    readGuard: resolveAuditReadGuard(params.agent, params.task),
+    readGuard,
   };
   writeSubagentLoadout(subagentSessionFile, loadout);
 
@@ -2468,6 +2513,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
+        const readGuardError = getReadGuardScopeError(
+          params.name?.trim() || params.agent,
+          resolveAuditReadGuard(params.agent, params.task),
+        );
+        if (readGuardError) {
+          return {
+            content: [{ type: "text", text: readGuardError }],
+            details: { error: "audit scope invalid", agent: params.agent },
+          };
+        }
+
         if (resolveWorktreeSetting(params, requestedDefs)) {
           const { effectiveCwd } = resolveSubagentPaths(params, requestedDefs);
           const worktreeError = getWorktreeSpawnError(effectiveCwd ?? ctx.cwd);
@@ -2847,6 +2903,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         if (loadoutError) {
           return { content: [{ type: "text" as const, text: loadoutError }], details: { error: loadoutError } };
         }
+        const resumeScopeError = getReadGuardScopeError(requestedName, resolveResumeReadGuard(loadout), "resume");
+        if (resumeScopeError) {
+          return {
+            content: [{ type: "text" as const, text: resumeScopeError }],
+            details: { error: "audit scope invalid", name: requestedName },
+          };
+        }
 
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
 
@@ -2927,7 +2990,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             // so the resumed process resolves the same agents/extensions and keeps
             // the same nested-spawn restriction it originally ran with.
             const resumeEnvParts: string[] = [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
-            appendReadGuardEnv(resumeEnvParts, resolveResumeReadGuard(loadout));
+            const resumeReadGuard = resolveResumeReadGuard(loadout);
+            const resumeReadGuardError = getReadGuardScopeError(name, resumeReadGuard, "resume");
+            if (resumeReadGuardError) throw new Error(resumeReadGuardError);
+            appendReadGuardEnv(resumeEnvParts, resumeReadGuard);
             const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
             if (resumeAgentDir) {
               resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);

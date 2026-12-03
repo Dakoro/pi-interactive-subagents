@@ -55,6 +55,73 @@ describe("audit read scope", () => {
   });
 });
 
+describe("audit read scope checks", () => {
+  it("refuses an empty, missing or non-directory target and a missing prompt file", () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-scope-check-")));
+    try {
+      const file = join(dir, "not-a-dir.txt");
+      const prompt = join(dir, "prompts", "p.md");
+      mkdirSync(join(dir, "prompts"));
+      writeFileSync(file, "x");
+      writeFileSync(prompt, "x");
+      const check = testApi.getReadGuardScopeError;
+
+      assert.equal(check("worker", null), null, "non-audit agents are not checked");
+      assert.equal(check("a", { dirs: [dir], files: [prompt] }), null);
+      assert.match(check("a", { dirs: [], files: [prompt] }), /Cannot launch audit agent "a": PI_AUDIT_TARGET_DIR is empty or unset/);
+      assert.match(check("a", { dirs: [join(dir, "missing")], files: [] }), /audit target .*missing \(from PI_AUDIT_TARGET_DIR\) does not exist or is not a directory/);
+      assert.match(check("a", { dirs: [file], files: [] }), /not-a-dir\.txt .*is not a directory/);
+      assert.match(check("a", { dirs: [dir], files: [join(dir, "prompts", "gone.md")] }), /prompt file .*gone\.md named in its task does not exist/);
+      assert.match(
+        check("a", { dirs: [join(dir, "missing")], files: [] }, "resume"),
+        /Cannot resume audit subagent "a": its audit target .* no longer exists.*spawn a fresh audit subagent/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to spawn an audit agent without a target before creating any pane", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-scope-spawn-")));
+    const previousCwd = process.cwd();
+    const savedTarget = process.env.PI_AUDIT_TARGET_DIR;
+    const savedMux = process.env.PI_SUBAGENT_MUX;
+    try {
+      mkdirSync(join(dir, ".pi", "agents"), { recursive: true });
+      writeFileSync(
+        join(dir, ".pi", "agents", "audit-general.md"),
+        "---\nname: audit-general\ntools: read, grep\nauto-exit: true\n---\nYou audit.\n",
+      );
+      process.chdir(dir);
+      delete process.env.PI_AUDIT_TARGET_DIR;
+      process.env.PI_SUBAGENT_MUX = "none-for-this-test"; // the check must come first
+      const registeredTools: any[] = [];
+      const api: any = new Proxy({}, {
+        get: (_t, prop) => prop === "registerTool" ? (tool: any) => registeredTools.push(tool) : () => {},
+      });
+      (subagentsModule as any).default(api);
+      const spawn = registeredTools.find((t) => t.name === "subagent");
+      const ctx = { cwd: dir, sessionManager: { getSessionFile: () => null, getSessionId: () => "s", getSessionDir: () => dir } };
+
+      const empty = await spawn.execute("c1", { agent: "audit-general", task: "Audit." }, undefined, undefined, ctx);
+      assert.equal(empty.details.error, "audit scope invalid");
+      assert.match(empty.content[0].text, /PI_AUDIT_TARGET_DIR is empty or unset/);
+
+      process.env.PI_AUDIT_TARGET_DIR = join(dir, "nowhere");
+      const missing = await spawn.execute("c2", { agent: "audit-general", task: "Audit." }, undefined, undefined, ctx);
+      assert.equal(missing.details.error, "audit scope invalid");
+      assert.match(missing.content[0].text, /nowhere \(from PI_AUDIT_TARGET_DIR\) does not exist/);
+    } finally {
+      process.chdir(previousCwd);
+      if (savedTarget === undefined) delete process.env.PI_AUDIT_TARGET_DIR;
+      else process.env.PI_AUDIT_TARGET_DIR = savedTarget;
+      if (savedMux === undefined) delete process.env.PI_SUBAGENT_MUX;
+      else process.env.PI_SUBAGENT_MUX = savedMux;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("audit read scope end to end (simulated Herdr, simulated child)", () => {
   const ENV_KEYS = [
     "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_BIN_PATH", "PI_SUBAGENT_MUX",
@@ -75,11 +142,12 @@ describe("audit read scope end to end (simulated Herdr, simulated child)", () =>
       sendUserMessage() {}, getAllTools: () => [],
       sendMessage: (message: any) => sent.push(message),
     };
-    const waitForResult = async () => {
-      for (let i = 0; i < 100 && !sent.some((m) => m.customType === "subagent_result"); i++) {
+    const results = () => sent.filter((m) => m.customType === "subagent_result");
+    const waitForResult = async (count = 1) => {
+      for (let i = 0; i < 100 && results().length < count; i++) {
         await new Promise((r) => setTimeout(r, 100));
       }
-      assert.ok(sent.some((m) => m.customType === "subagent_result"), "expected a subagent_result");
+      assert.ok(results().length >= count, `expected ${count} subagent_result(s)`);
     };
 
     try {
@@ -154,6 +222,13 @@ else console.log('{}');
       assert.ok(resumeScript.includes(`PI_SUBAGENT_READ_DIRS='${target}'`), resumeScript);
       assert.ok(resumeScript.includes(`PI_SUBAGENT_READ_FILES='${prompt}'`), resumeScript);
       writeFileSync(`${launched.details.sessionFile}.exitcode`, "0\n");
+      await waitForResult(2);
+
+      // Its audit target is deleted: resuming it again is refused, with no pane created.
+      rmSync(target, { recursive: true, force: true });
+      const refused = await message.execute("c3", { name: "audit", message: "Once more." }, undefined, undefined, ctx);
+      assert.equal(refused.details.error, "audit scope invalid", refused.content[0].text);
+      assert.match(refused.content[0].text, /Cannot resume audit subagent "audit": its audit target .*audited no longer exists/);
     } finally {
       handlers.get("session_shutdown")?.({}, {});
       process.chdir(previousCwd);
