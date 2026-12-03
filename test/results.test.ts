@@ -13,11 +13,14 @@ import {
 } from "../pi-extension/subagents/results.ts";
 
 describe("subagent result files", () => {
-  it("inlines up to 2000 characters by default; accepts only positive integers", () => {
+  it("inlines up to 2000 characters by default; accepts only non-negative safe integers", () => {
     assert.equal(DEFAULT_RESULT_INLINE_CHARS, 2000);
     assert.equal(resolveResultInlineChars(undefined), 2000);
     assert.equal(resolveResultInlineChars(" 500 "), 500);
-    for (const bad of ["0", "-1", "1.5", "lots"]) assert.equal(resolveResultInlineChars(bad), 2000, bad);
+    assert.equal(resolveResultInlineChars("0"), 0);
+    for (const bad of ["", "-1", "1.5", "lots", "99999999999999999999"]) {
+      assert.equal(resolveResultInlineChars(bad), 2000, bad);
+    }
   });
 
   it("names result files by subagent, run id and time under subagent-results/", () => {

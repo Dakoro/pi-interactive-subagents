@@ -13,14 +13,15 @@ import { dirname, join } from "node:path";
 
 export const DEFAULT_RESULT_INLINE_CHARS = 2000;
 
-/** Parse PI_SUBAGENT_RESULT_INLINE_CHARS. Anything but a positive integer means the default. */
-export function resolveResultInlineChars(raw: string | undefined = process.env.PI_SUBAGENT_RESULT_INLINE_CHARS): number {
-  const value = raw?.trim();
-  if (value && /^\d+$/.test(value)) {
-    const n = Number.parseInt(value, 10);
-    if (n >= 1) return n;
-  }
-  return DEFAULT_RESULT_INLINE_CHARS;
+/** Parse PI_SUBAGENT_RESULT_INLINE_CHARS. Anything but a non-negative integer means the default. */
+export function resolveResultInlineChars(
+  raw: string | undefined = process.env.PI_SUBAGENT_RESULT_INLINE_CHARS,
+): number {
+  if (raw === undefined) return DEFAULT_RESULT_INLINE_CHARS;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return DEFAULT_RESULT_INLINE_CHARS;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 0 ? n : DEFAULT_RESULT_INLINE_CHARS;
 }
 
 function slug(name: string): string {
