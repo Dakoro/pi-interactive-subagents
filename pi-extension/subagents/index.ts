@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { dirname, join, resolve } from "node:path";
+import path, { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   readdirSync,
@@ -1525,6 +1525,32 @@ function startWidgetRefresh() {
   (globalThis as any)[WIDGET_INTERVAL_KEY] = widgetInterval;
 }
 
+function isAuditAgentName(agent: string | null | undefined): boolean {
+  return agent === "audit-research" || agent === "audit-general";
+}
+
+function extractPromptFileFromTask(task: string | undefined): string[] {
+  if (!task) return [];
+  const m = task.match(/(\/[^\s"'`]+\/prompts\/[a-z0-9][a-z0-9_-]*\.md)\b/);
+  return m ? [m[1]] : [];
+}
+
+function appendAuditReadGuardEnv(
+  envParts: string[],
+  agent: string | null | undefined,
+  extraFiles: string[] = [],
+): void {
+  if (!isAuditAgentName(agent)) return;
+  const targetDirs = (process.env.PI_AUDIT_TARGET_DIR ?? "")
+    .split(path.delimiter)
+    .filter(Boolean);
+  envParts.push("PI_SUBAGENT_READ_GUARD=1");
+  envParts.push(`PI_SUBAGENT_READ_DIRS=${shellEscape(targetDirs.join(path.delimiter))}`);
+  if (extraFiles.length > 0) {
+    envParts.push(`PI_SUBAGENT_READ_FILES=${shellEscape(extraFiles.join(path.delimiter))}`);
+  }
+}
+
 /**
  * Launch a subagent: creates the multiplexer pane, builds the command, and
  * sends it. Returns a RunningSubagent — does NOT poll.
@@ -1748,12 +1774,14 @@ async function launchSubagent(
   };
   writeSubagentLoadout(subagentSessionFile, loadout);
 
+
   // Apply model, identity, and the default-deny tool/extension restriction via
   // the shared helper (same code path resume uses — they can't drift).
   applySandboxToParts(parts, loadout, { artifactDir, name: params.name });
 
   // Build env prefix: subagent identity + config dir propagation + spawn allowlist
   const envParts: string[] = [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
+  appendAuditReadGuardEnv(envParts, loadout.agent, extractPromptFileFromTask(params.task));
 
   if (resolvedAgentDir) {
     envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resolvedAgentDir)}`);
@@ -2868,6 +2896,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             // so the resumed process resolves the same agents/extensions and keeps
             // the same nested-spawn restriction it originally ran with.
             const resumeEnvParts: string[] = [`PI_SUBAGENT_MUX=${surface.startsWith("herdr:") ? "herdr" : "tmux"}`];
+            appendAuditReadGuardEnv(resumeEnvParts, loadout.agent);
             const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
             if (resumeAgentDir) {
               resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);

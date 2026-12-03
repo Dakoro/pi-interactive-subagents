@@ -19,6 +19,9 @@ import { renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createSubagentActivityRecorder } from "./activity.ts";
 import { createHerdrStateReporter } from "./herdr-state.ts";
 import { hasPendingSteers, joinSteerMessages, takeSteerMessages } from "./steer.ts";
+import path from "node:path";
+import { createReadGuardPolicy, assertReadablePath } from "./read-guard.ts";
+
 
 /** How often a subagent checks its steering channel for parent messages. */
 export const STEER_POLL_MS = 250;
@@ -147,6 +150,13 @@ export default function (pi: ExtensionAPI) {
   const subagentAgent = process.env.PI_SUBAGENT_AGENT ?? "";
   const deniedToolsValue = process.env.PI_DENY_TOOLS;
   const autoExit = process.env.PI_SUBAGENT_AUTO_EXIT === "1";
+  const readPolicy =
+    process.env.PI_SUBAGENT_READ_GUARD === "1"
+      ? createReadGuardPolicy(
+          (process.env.PI_SUBAGENT_READ_DIRS ?? "").split(path.delimiter).filter(Boolean),
+          (process.env.PI_SUBAGENT_READ_FILES ?? "").split(path.delimiter).filter(Boolean),
+        )
+      : null;
   const recorder = createSubagentActivityRecorder({
     runningChildId: process.env.PI_SUBAGENT_ID,
     activityFile: process.env.PI_SUBAGENT_ACTIVITY_FILE,
@@ -359,8 +369,21 @@ export default function (pi: ExtensionAPI) {
     recorder.toolExecutionStart((event as any).toolCallId, (event as any).toolName);
   });
 
-  pi.on("tool_call", (event) => {
+  pi.on("tool_call", async (event, ctx) => {
     recorder.toolCall((event as any).toolCallId, (event as any).toolName);
+
+    if (!readPolicy) return;
+    if (!["read", "ls", "find", "grep"].includes(event.toolName)) return;
+
+    const requested = String((event as any).input?.path ?? ctx.cwd);
+    try {
+      assertReadablePath(requested, ctx.cwd, readPolicy);
+    } catch (err) {
+      return {
+        block: true,
+        reason: err instanceof Error ? err.message : "READ_GUARD_DENIED",
+      };
+    }
   });
 
   pi.on("tool_execution_update", (event) => {
